@@ -522,6 +522,13 @@ pass "emulator-boot" "sys.boot_completed=1 after ${BOOT_SECONDS}s; emulator=PID 
 enable_adb_root
 cap_before="$(timeout 20 "$ADB" -s "$SERIAL" shell "ls /dev/log 2>&1; getprop ro.build.type" 2>&1 | tr -d '\r' | tr '\n' ' ' | cut -c1-160 || true)"
 info "guest-log-device" "/dev/log listing + build type: ${cap_before:-<empty>}"
+# API 17 emulator has no working RTC (boots at 1970-01-01), making every TLS
+# certificate "not yet valid"; set guest UTC clock from the runner.
+HOST_EPOCH="$(date -u +%s)"
+timeout 20 "$ADB" -s "$SERIAL" push scripts/set-time.armv7 /data/local/tmp/set-time > "$ART/set-time.log" 2>&1 || true
+timeout 20 "$ADB" -s "$SERIAL" shell "chmod 755 /data/local/tmp/set-time" >> "$ART/set-time.log" 2>&1 || true
+timeout 20 "$ADB" -s "$SERIAL" shell "/data/local/tmp/set-time $HOST_EPOCH; /system/bin/date" >> "$ART/set-time.log" 2>&1 || true
+echo "guest time after set-time: $(tr -d '\000\r' < "$ART/set-time.log" | tail -n 1 | cut -c1-120)"
 timeout 20 "$ADB" -s "$SERIAL" shell "cat /proc/cpuinfo" 2>&1 | tr -d '\000\r' > "$ART/cpuinfo.txt" || true
 echo "guest cpuinfo: $(grep -a -E '^Processor|^Features|^CPU part' "$ART/cpuinfo.txt" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
 timeout 20 "$ADB" -s "$SERIAL" shell "dmesg" 2>&1 | tr -d '\000\r' > "$ART/vfp-dmesg.txt" || true
