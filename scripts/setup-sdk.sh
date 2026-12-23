@@ -57,13 +57,15 @@ echo "== Installed emulator =="
 "$SDK/emulator/emulator" -version || true
 echo "== Bundled QEMU binaries =="
 ls -la "$SDK/emulator/qemu/linux-x86_64/" || true
-if [ ! -x "$SDK/emulator/qemu/linux-x86_64/qemu-system-arm" ]; then
-  echo "ERROR: qemu-system-arm missing from emulator 34.1.19 package"
+QEMU_ARM_BIN="$(ls "$SDK"/emulator/qemu/linux-x86_64/qemu-system-arm* 2>/dev/null | head -n 1 || true)"
+if [ -z "$QEMU_ARM_BIN" ] || [ ! -x "$QEMU_ARM_BIN" ]; then
+  echo "ERROR: qemu-system-arm* (32-bit ARM guest engine) missing from emulator 34.1.19 package"
   exit 1
 fi
+echo "32-bit ARM guest engine: $QEMU_ARM_BIN"
 echo "== Missing shared libraries (if any) =="
 ldd "$SDK/emulator/emulator" | grep -i "not found" || echo "none"
-ldd "$SDK/emulator/qemu/linux-x86_64/qemu-system-arm" | grep -i "not found" || echo "none"
+ldd "$QEMU_ARM_BIN" | grep -i "not found" || echo "none"
 
 echo "== API 17 system image files =="
 IMAGE_DIR="$SDK/system-images/android-17/default/armeabi-v7a"
