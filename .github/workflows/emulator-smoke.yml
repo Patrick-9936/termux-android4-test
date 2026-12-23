@@ -1,0 +1,88 @@
+name: API 17 emulator smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: APK URL to install and smoke-test (overridable for future builds)
+        required: true
+        default: https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.2/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk
+        type: string
+      boot_timeout_seconds:
+        description: Seconds to wait for the API 17 ARM emulator to finish booting (TCG is slow)
+        required: false
+        default: "2700"
+        type: string
+      bootstrap_timeout_seconds:
+        description: Seconds to wait for Termux bootstrap extraction
+        required: false
+        default: "900"
+        type: string
+      require_network_tests:
+        description: Fail the run unless apt update and pkg install succeed inside the emulator
+        required: false
+        default: true
+        type: boolean
+      emulator_cores:
+        description: Emulated CPU cores passed to the emulator (-cores)
+        required: false
+        default: "2"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api17-emulator-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  emulator-smoke:
+    name: Boot API 17 ARM emulator, install Termux, run bootstrap + package smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android/avd
+      APK_URL: ${{ inputs.apk_url }}
+      BOOT_TIMEOUT_SECONDS: ${{ inputs.boot_timeout_seconds }}
+      BOOTSTRAP_TIMEOUT_SECONDS: ${{ inputs.bootstrap_timeout_seconds }}
+      REQUIRE_NETWORK_TESTS: ${{ inputs.require_network_tests }}
+      EMULATOR_CORES: ${{ inputs.emulator_cores }}
+    steps:
+      - name: Check out test harness
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17 for sdkmanager
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install host dependencies
+        run: bash scripts/install-host-deps.sh
+
+      - name: Install Android SDK, pinned emulator 34.1.19 and API 17 ARM image
+        run: bash scripts/setup-sdk.sh
+
+      - name: Run API 17 emulator smoke test
+        run: bash scripts/run-emulator-smoke.sh "$APK_URL"
+
+      - name: Upload smoke-test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api17-emulator-smoke-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f artifacts/summary.md ]; then
+            cat artifacts/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No artifacts/summary.md was produced; see logs above." >> "$GITHUB_STEP_SUMMARY"
+          fi

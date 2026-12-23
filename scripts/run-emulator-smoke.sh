@@ -1,0 +1,622 @@
+#!/usr/bin/env bash
+# Boot an Android 4.2.2 (API 17) armeabi-v7a emulator with software TCG on an
+# x86_64 GitHub-hosted runner, install the Termux APK, wait for embedded
+# bootstrap extraction, run the on-prefix smoke test, and collect artifacts.
+set -uo pipefail
+
+APK_URL="${1:-${APK_URL:-}}"
+BOOT_TIMEOUT="${BOOT_TIMEOUT_SECONDS:-2700}"
+BOOTSTRAP_TIMEOUT="${BOOTSTRAP_TIMEOUT_SECONDS:-900}"
+REQUIRE_NETWORK="${REQUIRE_NETWORK_TESTS:-true}"
+EMULATOR_CORES="${EMULATOR_CORES:-2}"
+
+SDK="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
+export ANDROID_SDK_ROOT="$SDK"
+export ANDROID_HOME="$SDK"
+export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+
+ADB="$SDK/platform-tools/adb"
+EMULATOR="$SDK/emulator/emulator"
+AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
+SYSTEM_IMAGE_DIR="$SDK/system-images/android-17/default/armeabi-v7a"
+AVD_NAME="${AVD_NAME:-termux_api17}"
+SERIAL="${ANDROID_SERIAL:-emulator-5554}"
+PREFIX_DIR="/data/data/com.termux/files/usr"
+
+ART="${ARTIFACTS_DIR:-$PWD/artifacts}"
+WORK="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/termux-smoke"
+mkdir -p "$ART" "$WORK" "$ANDROID_AVD_HOME"
+: > "$ART/results.tsv"
+rm -f "$ART/summary.md" "$ART/screenshot.png" "$ART/apk-sha256.txt"
+
+FAILED=0
+BOOTED=0
+ADB_ONLINE=0
+EMU_PID=""
+BOOT_SECONDS="n/a"
+BOOTSTRAP_SECONDS="n/a"
+APK_SHA=""
+APK_SIZE=""
+OVERALL="FAILED"
+CURRENT_STAGE="init"
+START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+START_EPOCH="$(date +%s)"
+RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-Patrick-9936/termux-android4-test}/actions/runs/${GITHUB_RUN_ID:-0}"
+
+record() {
+  local status="$1" check="$2" detail="${3:-}"
+  detail="${detail//$'\t'/ }"
+  detail="${detail//$'\r'/ }"
+  detail="${detail//$'\n'/ }"
+  printf '%s\t%s\t%s\n' "$status" "$check" "$detail" >> "$ART/results.tsv"
+  printf '[%s] %s%s\n' "$status" "$check" "${detail:+ - $detail}"
+  if [ "$status" = "FAIL" ]; then FAILED=1; fi
+}
+
+pass() { record PASS "$1" "${2:-}"; }
+fail() { record FAIL "$1" "${2:-}"; }
+warn() { record WARN "$1" "${2:-}"; }
+info() { record INFO "$1" "${2:-}"; }
+
+write_summary() {
+  {
+    echo "# Android 4.2.2 (API 17) emulator smoke test"
+    echo
+    echo "- **Overall:** ${OVERALL}"
+    echo "- **Run:** ${RUN_URL}"
+    echo "- **Started (UTC):** ${START_TS}"
+    echo "- **Duration:** $(( $(date +%s) - START_EPOCH ))s"
+    echo "- **APK URL:** ${APK_URL}"
+    echo "- **APK SHA-256:** ${APK_SHA:-n/a} (${APK_SIZE:-n/a} bytes)"
+    echo "- **Emulator:** $(cat "$ART/emulator-version.txt" 2>/dev/null | head -n 1 || echo n/a)"
+    echo "- **System image:** \`system-images;android-17;default;armeabi-v7a\` (rev 6)"
+    echo "- **Boot time:** ${BOOT_SECONDS}s; **bootstrap extraction:** ${BOOTSTRAP_SECONDS}s"
+    echo "- **Network tests required:** ${REQUIRE_NETWORK}"
+    echo
+    echo "| Status | Check | Detail |"
+    echo "|---|---|---|"
+    while IFS=$'\t' read -r st check detail; do
+      detail="${detail//|/\\|}"
+      printf '| %s | %s | %s |\n' "$st" "$check" "$detail"
+    done < "$ART/results.tsv"
+    echo
+    echo "Artifacts: \`summary.md\`, \`run.log\` (job log), \`emulator.log\`, \`install-host.log\`, \`logcat-full.txt\`, \`logcat-crash.txt\`, \`logcat-termux.txt\`, \`prefix-smoke.log\`, \`ps.txt\`, \`activity-top.txt\`, \`screenshot.png\` (when captured)."
+  } > "$ART/summary.md"
+}
+
+termux_crashed() {
+  local crash
+  crash="$(timeout 25 "$ADB" -s "$SERIAL" logcat -d -v brief -b crash 2>/dev/null | tr -d '\r' || true)"
+  case "$crash" in
+    *com.termux*) return 0 ;;
+  esac
+  return 1
+}
+
+emulator_alive() {
+  if [ -n "$EMU_PID" ] && kill -0 "$EMU_PID" 2>/dev/null; then
+    return 0
+  fi
+  if pgrep -f "qemu-system-arm" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+collect_artifacts() {
+  local adb="$ADB" s="$SERIAL" art="$ART"
+  [ "$ADB_ONLINE" = "1" ] || return 0
+  timeout 90 "$adb" -s "$s" logcat -d -v threadtime > "$art/logcat-full.txt" 2>&1 || true
+  timeout 40 "$adb" -s "$s" logcat -d -v threadtime -b crash > "$art/logcat-crash.txt" 2>&1 || true
+  timeout 40 "$adb" -s "$s" logcat -d -v threadtime -s Termux TermuxInstaller AndroidRuntime DEBUG libc linker > "$art/logcat-termux.txt" 2>&1 || true
+  timeout 25 "$adb" -s "$s" shell ps > "$art/ps.txt" 2>&1 || true
+  timeout 25 "$adb" -s "$s" shell getprop > "$art/getprop.txt" 2>&1 || true
+  if [ "$BOOTED" = "1" ]; then
+    timeout 35 "$adb" -s "$s" shell dumpsys activity top > "$art/activity-top.txt" 2>&1 || true
+    timeout 35 "$adb" -s "$s" shell "run-as com.termux ls -la /data/data/com.termux/files/usr/bin" > "$art/prefix-bin-ls.txt" 2>&1 || true
+    timeout 35 "$adb" -s "$s" shell screencap -p /data/local/tmp/smoke-screen.png > "$art/screencap.log" 2>&1 || true
+    timeout 35 "$adb" -s "$s" pull /data/local/tmp/smoke-screen.png "$art/screenshot.png" >/dev/null 2>&1 || true
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  if [ "$BOOTED" = "1" ] || [ "$ADB_ONLINE" = "1" ]; then
+    collect_artifacts
+  fi
+  if [ -n "$EMU_PID" ] && emulator_alive; then
+    timeout 15 "$ADB" -s "$SERIAL" emu kill >/dev/null 2>&1
+    for _ in 1 2 3 4 5; do
+      emulator_alive || break
+      sleep 1
+    done
+    if emulator_alive; then
+      kill "$EMU_PID" 2>/dev/null
+      pkill -f "qemu-system-arm" 2>/dev/null
+      sleep 1
+      pkill -9 -f "qemu-system-arm" 2>/dev/null
+    fi
+    wait "$EMU_PID" 2>/dev/null
+  fi
+  if [ "$FAILED" -ne 0 ] || [ "$rc" -ne 0 ]; then
+    OVERALL="FAILED"
+    echo
+    echo "===== Emulator log tail (failure diagnostics) ====="
+    tail -n 100 "$ART/emulator.log" 2>/dev/null || true
+  else
+    OVERALL="PASSED"
+  fi
+  write_summary
+  echo
+  echo "===== SMOKE TEST SUMMARY: ${OVERALL} (exit ${rc}) ====="
+  cat "$ART/summary.md" 2>/dev/null || true
+  if [ "$rc" -eq 0 ] && [ "$FAILED" -ne 0 ]; then rc=1; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+if [ -z "$APK_URL" ]; then
+  fail "input" "APK URL is empty"
+  exit 2
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="apk-download"
+echo "== Downloading APK =="
+echo "APK_URL=$APK_URL"
+APK_FILE="$WORK/termux.apk"
+if ! curl -fL --retry 3 --retry-delay 3 --connect-timeout 25 -o "$APK_FILE" "$APK_URL"; then
+  fail "apk-download" "curl failed for $APK_URL"
+  exit 1
+fi
+APK_SIZE="$(stat -c %s "$APK_FILE" 2>/dev/null || echo '?')"
+APK_SHA="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+printf '%s  %s\n' "$APK_SHA" "$(basename "$APK_URL")" > "$ART/apk-sha256.txt"
+echo "${APK_SHA}  termux.apk (${APK_SIZE} bytes)" | tee "$ART/apk-sha256.txt"
+pass "apk-download" "$APK_SIZE bytes, sha256=$APK_SHA"
+
+if unzip -l "$APK_FILE" > "$ART/apk-contents.txt" 2>&1; then
+  if grep -q 'lib/armeabi-v7a/libtermux-bootstrap.so' "$ART/apk-contents.txt"; then
+    pass "apk-static-bootstrap-lib" "lib/armeabi-v7a/libtermux-bootstrap.so present"
+  else
+    warn "apk-static-bootstrap-lib" "lib/armeabi-v7a/libtermux-bootstrap.so not found in APK listing"
+  fi
+  if grep -qE 'lib/(x86|arm64-v8a|x86_64)/' "$ART/apk-contents.txt"; then
+    info "apk-static-abis" "APK also lists non-armv7 libs: $(grep -oE 'lib/[^/]+/' "$ART/apk-contents.txt" | sort -u | tr '\n' ' ')"
+  else
+    info "apk-static-abis" "armeabi-v7a only"
+  fi
+  if grep -q 'classes.dex' "$ART/apk-contents.txt"; then
+    pass "apk-static-dex" "classes.dex present"
+  else
+    fail "apk-static-dex" "classes.dex missing from APK"
+  fi
+else
+  warn "apk-static-listing" "unzip -l failed"
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="avd-create"
+echo "== Checking emulator and image =="
+[ -x "$EMULATOR" ] || { fail "emulator-binary" "missing $EMULATOR"; exit 1; }
+[ -x "$ADB" ] || { fail "adb-binary" "missing $ADB"; exit 1; }
+[ -x "$AVDMANAGER" ] || { fail "avdmanager-binary" "missing $AVDMANAGER"; exit 1; }
+[ -d "$SYSTEM_IMAGE_DIR" ] || { fail "system-image" "missing $SYSTEM_IMAGE_DIR"; exit 1; }
+"$EMULATOR" -version > "$ART/emulator-version.txt" 2>&1 || true
+head -n 8 "$ART/emulator-version.txt" || true
+ls -la "$SDK/emulator/qemu/linux-x86_64/" > "$ART/qemu-binaries.txt" 2>&1 || true
+if ldd "$EMULATOR" 2>&1 | grep -i 'not found' > "$ART/emulator-missing-libs.txt"; then
+  cat "$ART/emulator-missing-libs.txt"
+  fail "emulator-host-libs" "missing: $(tr '\n' ' ' < "$ART/emulator-missing-libs.txt")"
+  exit 1
+else
+  rm -f "$ART/emulator-missing-libs.txt"
+fi
+
+echo "== Creating AVD $AVD_NAME =="
+export PATH="$SDK/cmdline-tools/latest/bin:$SDK/platform-tools:$PATH"
+rm -rf "$ANDROID_AVD_HOME/${AVD_NAME}.avd" "$ANDROID_AVD_HOME/${AVD_NAME}.ini"
+if ! echo no | "$AVDMANAGER" create avd -n "$AVD_NAME" -k "system-images;android-17;default;armeabi-v7a" -d "Nexus S" --force > "$ART/avd-create.log" 2>&1; then
+  echo "Nexus S device profile failed; retrying avdmanager without --device"
+  cat "$ART/avd-create.log" || true
+  : > "$ART/avd-create.log"
+  echo no | "$AVDMANAGER" create avd -n "$AVD_NAME" -k "system-images;android-17;default;armeabi-v7a" --force >> "$ART/avd-create.log" 2>&1 || true
+fi
+cat "$ART/avd-create.log" || true
+AVD_CONFIG="$ANDROID_AVD_HOME/${AVD_NAME}.avd/config.ini"
+if [ ! -f "$AVD_CONFIG" ]; then
+  fail "avd-create" "config.ini was not created at $AVD_CONFIG"
+  exit 1
+fi
+
+python3 - "$AVD_CONFIG" "$EMULATOR_CORES" <<'PY'
+import sys
+path, cores = sys.argv[1], sys.argv[2]
+updates = {
+    "hw.ramSize": "1024",
+    "hw.cpu.ncore": cores,
+    "hw.gpu.enabled": "yes",
+    "hw.gpu.mode": "swiftshader_indirect",
+    "hw.audioInput": "no",
+    "hw.audioOutput": "no",
+    "hw.camera.back": "none",
+    "hw.camera.front": "none",
+    "hw.keyboard": "yes",
+    "hw.sdCard": "no",
+    "disk.dataPartition.size": "2048M",
+    "vm.heapSize": "64",
+    "hw.lcd.width": "480",
+    "hw.lcd.height": "800",
+    "hw.lcd.density": "240",
+    "fastboot.forceColdBoot": "yes",
+    "fastboot.forceFastBoot": "no",
+    "showDeviceFrame": "no",
+}
+lines = []
+seen = set()
+try:
+    with open(path) as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if "=" in line and not line.lstrip().startswith("#"):
+                key = line.split("=", 1)[0].strip()
+                if key in updates:
+                    lines.append(f"{key}={updates[key]}")
+                    seen.add(key)
+                    continue
+            lines.append(line)
+except FileNotFoundError:
+    pass
+for key, val in updates.items():
+    if key not in seen:
+        lines.append(f"{key}={val}")
+with open(path, "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+echo "--- AVD config ---"
+cat "$AVD_CONFIG" > "$ART/avd-config.ini"
+cat "$AVD_CONFIG"
+pass "avd-create" "$AVD_NAME (RAM 1024MB, ${EMULATOR_CORES} cores, 2GB data, swiftshader_indirect)"
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="emulator-launch"
+echo "== Starting emulator (software TCG, no KVM, API 17 ARM) =="
+"$ADB" kill-server >/dev/null 2>&1 || true
+"$ADB" start-server >/dev/null 2>&1 || true
+"$EMULATOR" -avd "$AVD_NAME" -port 5554 \
+  -no-window -no-audio -no-boot-anim -no-snapshot -no-accel \
+  -gpu swiftshader_indirect -memory 1024 -cores "$EMULATOR_CORES" \
+  -netdelay none -netspeed full -no-metrics \
+  -show-kernel -verbose \
+  > "$ART/emulator.log" 2>&1 &
+EMU_PID=$!
+echo "Emulator launcher PID: $EMU_PID"
+sleep 3
+if ! emulator_alive; then
+  echo "Emulator exited immediately; log:"
+  cat "$ART/emulator.log" 2>/dev/null || true
+  fail "emulator-start" "emulator process exited immediately"
+  exit 1
+fi
+
+CURRENT_STAGE="emulator-boot"
+BOOT_START="$(date +%s)"
+NEXT_REPORT=0
+LAST_STATE=""
+LAST_BOOT=""
+LAST_BOOTANIM=""
+while :; do
+  NOW="$(date +%s)"
+  ELAPSED=$(( NOW - BOOT_START ))
+  if ! emulator_alive; then
+    echo "Emulator process died after ${ELAPSED}s; log tail:"
+    tail -n 120 "$ART/emulator.log" 2>/dev/null || true
+    fail "emulator-boot" "emulator process exited after ${ELAPSED}s"
+    exit 1
+  fi
+
+  LAST_STATE="$(timeout 15 "$ADB" -s "$SERIAL" get-state 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+  if [ "$LAST_STATE" = "device" ]; then
+    ADB_ONLINE=1
+    LAST_BOOT="$(timeout 15 "$ADB" -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ' || true)"
+    LAST_BOOTANIM="$(timeout 15 "$ADB" -s "$SERIAL" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r\n ' || true)"
+    if [ "$LAST_BOOT" = "1" ]; then
+      BOOT_SECONDS="$ELAPSED"
+      echo "sys.boot_completed=1 after ${ELAPSED}s"
+      break
+    fi
+  fi
+
+  if [ "$ELAPSED" -ge "$NEXT_REPORT" ]; then
+    echo "[boot +${ELAPSED}s] adb_state=${LAST_STATE:-none} sys.boot_completed=${LAST_BOOT:-?} init.svc.bootanim=${LAST_BOOTANIM:-?}"
+    NEXT_REPORT=$(( ELAPSED + 30 ))
+  fi
+
+  if [ "$ELAPSED" -ge "$BOOT_TIMEOUT" ]; then
+    echo "Boot timed out after ${ELAPSED}s; emulator log tail:"
+    tail -n 120 "$ART/emulator.log" 2>/dev/null || true
+    fail "emulator-boot" "timed out after ${ELAPSED}s (adb_state=${LAST_STATE:-none}, boot_completed=${LAST_BOOT:-?}, bootanim=${LAST_BOOTANIM:-?})"
+    exit 1
+  fi
+  sleep 10
+done
+BOOTED=1
+# Give ActivityManager/package manager a moment to settle after boot_completed.
+sleep 10
+pass "emulator-boot" "sys.boot_completed=1 after ${BOOT_SECONDS}s; emulator=PID ${EMU_PID}; KVM not used"
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="device-preflight"
+echo "== Device preflight =="
+timeout 30 "$ADB" -s "$SERIAL" shell getprop > "$ART/getprop-boot.txt" 2>&1 || true
+SDK_PROP="$(tr -d '\r' < "$ART/getprop-boot.txt" | grep -E '^\[ro\.build\.version\.sdk\]' | sed -E 's/.*: \[(.*)\]/\1/' | head -n 1 || true)"
+REL_PROP="$(tr -d '\r' < "$ART/getprop-boot.txt" | grep -E '^\[ro\.build\.version\.release\]' | sed -E 's/.*: \[(.*)\]/\1/' | head -n 1 || true)"
+ABI_PROP="$(tr -d '\r' < "$ART/getprop-boot.txt" | grep -E '^\[ro\.product\.cpu\.abi\]' | sed -E 's/.*: \[(.*)\]/\1/' | head -n 1 || true)"
+echo "ro.build.version.release=$REL_PROP sdk=$SDK_PROP abi=$ABI_PROP"
+if [ "$SDK_PROP" = "17" ] && [ "$ABI_PROP" = "armeabi-v7a" ]; then
+  pass "device-identity" "Android $REL_PROP (API $SDK_PROP), $ABI_PROP"
+else
+  fail "device-identity" "unexpected guest: release='$REL_PROP' sdk='$SDK_PROP' abi='$ABI_PROP'"
+fi
+
+echo "--- enabling unknown sources / disabling verifier / keeping screen on ---"
+SETTINGS_LOG="$ART/settings.log"
+: > "$SETTINGS_LOG"
+for cmd in \
+  "settings put secure install_non_market_apps 1" \
+  "settings put global package_verifier_enable 0" \
+  "settings put global verifier_verify_adb_installs 0" \
+  "settings put system screen_off_timeout 2147483647" \
+  "svc power stayon true"; do
+  echo "\$ adb shell $cmd" >> "$SETTINGS_LOG"
+  timeout 25 "$ADB" -s "$SERIAL" shell "$cmd" >> "$SETTINGS_LOG" 2>&1 || echo "(exit $?)" >> "$SETTINGS_LOG"
+done
+cat "$SETTINGS_LOG"
+UNKNOWN_SRC="$(timeout 20 "$ADB" -s "$SERIAL" shell settings get secure install_non_market_apps 2>/dev/null | tr -d '\r\n ' || true)"
+if [ "$UNKNOWN_SRC" = "1" ]; then
+  pass "unknown-sources" "secure install_non_market_apps=1"
+else
+  warn "unknown-sources" "settings get secure install_non_market_apps returned '${UNKNOWN_SRC:-<error>}' (adb install does not rely on it)"
+fi
+# Unlock the API 17 slide lock; MENU (82) is the classic emulator unlock key.
+timeout 25 "$ADB" -s "$SERIAL" shell input keyevent 82 >> "$ART/settings.log" 2>&1 || true
+timeout 25 "$ADB" -s "$SERIAL" shell input keyevent 82 >> "$ART/settings.log" 2>&1 || true
+
+echo "--- waiting for package manager ---"
+PM_READY=0
+for _ in $(seq 1 30); do
+  PM_OUT="$(timeout 25 "$ADB" -s "$SERIAL" shell pm path android 2>&1 | tr -d '\r' || true)"
+  case "$PM_OUT" in
+    package:*) PM_READY=1; break ;;
+  esac
+  sleep 5
+done
+if [ "$PM_READY" = "1" ]; then
+  pass "package-manager" "pm path android -> $PM_OUT"
+else
+  fail "package-manager" "pm path android did not become ready"
+  exit 1
+fi
+
+echo "--- network interface / DNS precheck ---"
+NET_LOG="$ART/network-precheck.txt"
+: > "$NET_LOG"
+for _ in $(seq 1 24); do
+  IP_OUT="$(timeout 20 "$ADB" -s "$SERIAL" shell ip addr show eth0 2>&1 | tr -d '\r' || true)"
+  case "$IP_OUT" in
+    *10.0.2.*) break ;;
+  esac
+  sleep 5
+done
+{
+  echo "\$ ip addr show eth0"
+  printf '%s\n' "$IP_OUT"
+  echo "\$ ip route"
+  timeout 20 "$ADB" -s "$SERIAL" shell ip route 2>&1 | tr -d '\r' || true
+  echo "\$ getprop net.dns1"
+  timeout 20 "$ADB" -s "$SERIAL" shell getprop net.dns1 2>&1 | tr -d '\r' || true
+  echo "\$ ping -c 2 8.8.8.8"
+  timeout 30 "$ADB" -s "$SERIAL" shell ping -c 2 8.8.8.8 2>&1 | tr -d '\r' || true
+} >> "$NET_LOG" 2>&1
+cat "$NET_LOG"
+if printf '%s\n' "$IP_OUT" | grep -q '10\.0\.2\.'; then
+  pass "network-interface" "eth0 has an emulator NAT address"
+else
+  warn "network-interface" "eth0 did not report a 10.0.2.x address within 120s"
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="apk-install"
+echo "== Installing APK =="
+INSTALL_LOG="$ART/install-host.log"
+INSTALL_OK=0
+timeout 900 "$ADB" -s "$SERIAL" install -r "$APK_FILE" > "$INSTALL_LOG" 2>&1
+INSTALL_RC=$?
+cat "$INSTALL_LOG"
+if [ "$INSTALL_RC" -eq 0 ] && grep -q 'Success' "$INSTALL_LOG"; then
+  INSTALL_OK=1
+else
+  echo "adb install failed (exit $INSTALL_RC); trying push + pm install fallback"
+  {
+    echo "--- adb install failed with exit $INSTALL_RC ---"
+    echo "--- fallback: adb push + pm install ---"
+  } >> "$INSTALL_LOG"
+  timeout 180 "$ADB" -s "$SERIAL" push "$APK_FILE" /data/local/tmp/termux.apk >> "$INSTALL_LOG" 2>&1 || true
+  timeout 900 "$ADB" -s "$SERIAL" shell pm install -r /data/local/tmp/termux.apk >> "$INSTALL_LOG" 2>&1
+  FALLBACK_RC=$?
+  cat "$INSTALL_LOG"
+  if [ "$FALLBACK_RC" -eq 0 ] && tail -n 5 "$INSTALL_LOG" | grep -q 'Success'; then
+    INSTALL_OK=1
+  fi
+fi
+if [ "$INSTALL_OK" = "1" ]; then
+  pass "apk-install" "installed com.termux (adb install -r or pm install fallback)"
+else
+  fail "apk-install" "installation failed; see install-host.log"
+  exit 1
+fi
+
+timeout 60 "$ADB" -s "$SERIAL" shell dumpsys package com.termux > "$ART/package-dump.txt" 2>&1 || true
+grep -E 'versionName|versionCode|codePath|pkgFlags|DEBUGGABLE' "$ART/package-dump.txt" | head -n 8 || true
+timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux id" > "$ART/run-as-check.txt" 2>&1
+RUN_AS_RC=$?
+cat "$ART/run-as-check.txt"
+if [ "$RUN_AS_RC" -eq 0 ]; then
+  pass "run-as" "$(tr -d '\r\n' < "$ART/run-as-check.txt")"
+else
+  fail "run-as" "run-as com.termux failed; cannot execute in-prefix smoke tests"
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="activity-launch"
+echo "== Launching com.termux/.app.TermuxActivity =="
+timeout 30 "$ADB" -s "$SERIAL" logcat -c >/dev/null 2>&1 || true
+timeout 240 "$ADB" -s "$SERIAL" shell am start -W -n com.termux/.app.TermuxActivity > "$ART/am-start.log" 2>&1
+AM_RC=$?
+cat "$ART/am-start.log"
+if grep -qE '^(Error:|Exception|.*Permission Denial)' "$ART/am-start.log"; then
+  fail "activity-launch" "am start reported an error (exit $AM_RC); see am-start.log"
+  exit 1
+elif grep -qE 'Status: ok|Activity: com\.termux/\.app\.TermuxActivity' "$ART/am-start.log"; then
+  pass "activity-launch" "com.termux/.app.TermuxActivity started (am exit $AM_RC)"
+else
+  warn "activity-launch" "am start output did not contain expected Status: ok (exit $AM_RC); polling bootstrap anyway"
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="bootstrap"
+echo "== Waiting for embedded bootstrap extraction (timeout ${BOOTSTRAP_TIMEOUT}s) =="
+BS_START="$(date +%s)"
+BS_NEXT_REPORT=0
+BS_OK=0
+while :; do
+  NOW="$(date +%s)"
+  BS_ELAPSED=$(( NOW - BS_START ))
+  if ! emulator_alive; then
+    fail "bootstrap-extraction" "emulator exited during bootstrap wait after ${BS_ELAPSED}s"
+    exit 1
+  fi
+  if timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux ls $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login" >/dev/null 2>&1; then
+    BS_OK=1
+    BOOTSTRAP_SECONDS="$BS_ELAPSED"
+    echo "bootstrap files present after ${BS_ELAPSED}s"
+    break
+  fi
+  if termux_crashed; then
+    fail "bootstrap-extraction" "com.termux crashed during bootstrap extraction (see logcat-crash.txt)"
+    exit 1
+  fi
+  if [ "$BS_ELAPSED" -ge "$BS_NEXT_REPORT" ]; then
+    FILES_NOW="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls /data/data/com.termux/files 2>&1" | tr -d '\r' | tr '\n' ' ' | cut -c1-200 || true)"
+    TERMUX_LOG_NOW="$(timeout 30 "$ADB" -s "$SERIAL" logcat -d -v brief -s Termux TermuxInstaller AndroidRuntime DEBUG 2>/dev/null | tr -d '\r' | tail -n 3 | tr '\n' '|' | cut -c1-600 || true)"
+    echo "[bootstrap +${BS_ELAPSED}s] files=[${FILES_NOW}] recent=[${TERMUX_LOG_NOW}]"
+    BS_NEXT_REPORT=$(( BS_ELAPSED + 30 ))
+  fi
+  if [ "$BS_ELAPSED" -ge "$BOOTSTRAP_TIMEOUT" ]; then
+    fail "bootstrap-extraction" "timed out after ${BS_ELAPSED}s waiting for $PREFIX_DIR/bin/bash and login"
+    timeout 30 "$ADB" -s "$SERIAL" logcat -d -v threadtime -s Termux TermuxInstaller AndroidRuntime DEBUG > "$ART/logcat-bootstrap-timeout.txt" 2>&1 || true
+    tail -n 80 "$ART/logcat-bootstrap-timeout.txt" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 10
+done
+if [ "$BS_OK" != "1" ]; then
+  fail "bootstrap-extraction" "bootstrap files not found"
+  exit 1
+fi
+# Let the activity finish switching from installer to terminal session.
+sleep 8
+timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -l $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/apt $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/lib/libtermux-exec-ld-preload.so $PREFIX_DIR/etc/apt/sources.list" > "$ART/bootstrap-files.txt" 2>&1 || true
+cat "$ART/bootstrap-files.txt" 2>/dev/null || true
+pass "bootstrap-extraction" "bash and login exist after ${BOOTSTRAP_SECONDS}s; embedded bootstrap extracted by TermuxActivity"
+
+if timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls $PREFIX_DIR/etc/termux/bootstrap/termux-bootstrap-second-stage.sh" >/dev/null 2>&1; then
+  info "bootstrap-second-stage" "script present in prefix (should have run during extraction)"
+else
+  info "bootstrap-second-stage" "no second-stage script in extracted prefix (optional; bootstrap zip contains none)"
+fi
+
+if termux_crashed; then
+  fail "no-crash-after-bootstrap" "com.termux appears in crash logcat buffer"
+  exit 1
+else
+  pass "no-crash-after-bootstrap" "no com.termux entry in crash logcat buffer"
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="prefix-smoke"
+echo "== Pushing in-prefix smoke test =="
+timeout 60 "$ADB" -s "$SERIAL" push scripts/device-smoke-test.sh /data/local/tmp/termux-device-smoke.sh > "$ART/adb-push-scripts.log" 2>&1 || true
+timeout 60 "$ADB" -s "$SERIAL" push scripts/emulator-prefix-wrapper.sh /data/local/tmp/termux-prefix-wrapper.sh >> "$ART/adb-push-scripts.log" 2>&1 || true
+cat "$ART/adb-push-scripts.log"
+timeout 30 "$ADB" -s "$SERIAL" shell chmod 644 /data/local/tmp/termux-device-smoke.sh /data/local/tmp/termux-prefix-wrapper.sh >> "$ART/adb-push-scripts.log" 2>&1 || true
+
+NET_FLAG="--require-network"
+if [ "$REQUIRE_NETWORK" = "false" ] || [ "$REQUIRE_NETWORK" = "0" ]; then
+  NET_FLAG="--optional-network"
+fi
+SMOKE_CMD="run-as com.termux sh /data/local/tmp/termux-prefix-wrapper.sh --package ncurses-utils $NET_FLAG"
+echo "\$ adb shell $SMOKE_CMD"
+timeout 1800 "$ADB" -s "$SERIAL" shell "$SMOKE_CMD" > "$ART/prefix-smoke.log" 2>&1
+SMOKE_RC=$?
+cat "$ART/prefix-smoke.log"
+if [ "$SMOKE_RC" -eq 0 ] && grep -q '^RESULT: PASS' "$ART/prefix-smoke.log"; then
+  SMOKE_COUNTS="$(grep -E '^PASS=[0-9]+ FAIL=' "$ART/prefix-smoke.log" | tail -n 1 | tr -d '\r' || true)"
+  pass "prefix-smoke" "device-smoke-test.sh passed inside Termux prefix (${SMOKE_COUNTS:-exit 0})"
+else
+  fail "prefix-smoke" "device-smoke-test.sh failed or timed out (exit $SMOKE_RC); see prefix-smoke.log"
+fi
+
+# ---------------------------------------------------------------------------
+CURRENT_STAGE="post-checks"
+echo "== Post-smoke app health checks =="
+PS_OUT="$(timeout 30 "$ADB" -s "$SERIAL" shell ps 2>&1 | tr -d '\r' || true)"
+if printf '%s\n' "$PS_OUT" | grep -q 'com\.termux'; then
+  pass "app-process-alive" "com.termux process is alive after smoke tests"
+else
+  fail "app-process-alive" "com.termux process is not running after smoke tests"
+fi
+if printf '%s\n' "$PS_OUT" | grep -qE 'com\.termux/files/usr/bin/(login|bash|sh)'; then
+  pass "terminal-session-process" "Termux prefix shell/login process is running"
+else
+  warn "terminal-session-process" "no com.termux/files/usr/bin/{login,bash,sh} process seen in ps (see ps.txt)"
+fi
+
+TOP_OUT="$(timeout 30 "$ADB" -s "$SERIAL" shell dumpsys activity top 2>&1 | tr -d '\r' || true)"
+printf '%s\n' "$TOP_OUT" > "$ART/activity-top.txt"
+if printf '%s\n' "$TOP_OUT" | grep -q 'ACTIVITY com\.termux/'; then
+  pass "foreground-activity" "$(printf '%s\n' "$TOP_OUT" | grep 'ACTIVITY com\.termux/' | head -n 1)"
+else
+  warn "foreground-activity" "dumpsys activity top does not list com.termux as top activity"
+fi
+
+CRASH_OUT="$(timeout 30 "$ADB" -s "$SERIAL" logcat -d -v brief -b crash 2>&1 | tr -d '\r' || true)"
+if printf '%s\n' "$CRASH_OUT" | grep -q 'com\.termux'; then
+  printf '%s\n' "$CRASH_OUT"
+  fail "no-final-crash" "com.termux appears in crash logcat buffer"
+else
+  pass "no-final-crash" "no com.termux entry in crash logcat buffer"
+fi
+
+CRASHES_ALL="$(timeout 35 "$ADB" -s "$SERIAL" logcat -d -v threadtime 2>/dev/null | grep -c 'FATAL EXCEPTION' || true)"
+info "logcat-fatal-count" "FATAL EXCEPTION lines in full logcat: ${CRASHES_ALL:-0} (see logcat-full.txt for process attribution)"
+
+# capture a screenshot while Termux is still foreground
+timeout 35 "$ADB" -s "$SERIAL" shell screencap -p /data/local/tmp/smoke-screen.png > "$ART/screencap.log" 2>&1 || true
+timeout 35 "$ADB" -s "$SERIAL" pull /data/local/tmp/smoke-screen.png "$ART/screenshot.png" >/dev/null 2>&1 || true
+if [ -s "$ART/screenshot.png" ]; then
+  info "screenshot" "$(stat -c %s "$ART/screenshot.png") bytes captured"
+else
+  warn "screenshot" "screencap did not produce a non-empty screenshot.png"
+fi
+
+CURRENT_STAGE="done"
+if [ "$FAILED" -eq 0 ]; then
+  echo "== ALL CHECKS PASSED =="
+  exit 0
+else
+  echo "== SMOKE TEST FAILED =="
+  exit 1
+fi

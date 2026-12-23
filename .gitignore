@@ -1,0 +1,5 @@
+.scratch/
+artifacts/
+android-sdk/
+*.log
+*.png
