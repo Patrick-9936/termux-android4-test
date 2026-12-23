@@ -10,6 +10,8 @@ BOOTSTRAP_TIMEOUT="${BOOTSTRAP_TIMEOUT_SECONDS:-900}"
 BOOTSTRAP_STALL="${BOOTSTRAP_STALL_SECONDS:-240}"
 REQUIRE_NETWORK="${REQUIRE_NETWORK_TESTS:-true}"
 EMULATOR_CORES="${EMULATOR_CORES:-2}"
+MANUAL_BOOTSTRAP="${MANUAL_BOOTSTRAP:-false}"
+MANUAL_STAGED=0
 
 SDK="${ANDROID_SDK_ROOT:-$HOME/android-sdk}"
 export ANDROID_SDK_ROOT="$SDK"
@@ -177,22 +179,15 @@ capture_guest_diagnostics() {
 }
 
 dump_prefix_present() {
-  local d="$ART/diag" lsout plain sh_lib sh_pre bash_plain
+  local d="$ART/diag" lsout probe_out
   mkdir -p "$d"
-  lsout="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -la $PREFIX_DIR $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/sh $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/etc/termux/bootstrap/ 2>&1" 2>&1 | tr -d '\r' || true)"
+  lsout="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -la $PREFIX_DIR $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/sh $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-support.so $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/etc/termux/bootstrap/ 2>&1" 2>&1 | tr -d '\r' || true)"
   printf '%s\n' "$lsout" > "$d/prefix-present-ls.txt"
-  plain="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux $PREFIX_DIR/bin/sh -c 'echo SH_PLAIN_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
-  sh_lib="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux env LD_LIBRARY_PATH=$PREFIX_DIR/lib $PREFIX_DIR/bin/sh -c 'echo SH_LIBPATH_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
-  sh_pre="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux env LD_LIBRARY_PATH=$PREFIX_DIR/lib LD_PRELOAD=$PREFIX_DIR/lib/libandroid-compat.so:$PREFIX_DIR/lib/libtermux-exec-ld-preload.so $PREFIX_DIR/bin/sh -c 'echo SH_PRELOAD_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
-  bash_plain="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux $PREFIX_DIR/bin/bash -c 'echo BASH_PLAIN_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
-  {
-    echo "sh plain: ${plain:-<empty>}"
-    echo "sh libpath: ${sh_lib:-<empty>}"
-    echo "sh preload: ${sh_pre:-<empty>}"
-    echo "bash plain: ${bash_plain:-<empty>}"
-  } > "$d/prefix-shell-probes.txt"
+  probe_out="$(timeout 40 "$ADB" -s "$SERIAL" shell "run-as com.termux /system/bin/sh /data/local/tmp/termux-bootstrap-probe.sh" 2>&1 | tr -d '\r' || true)"
+  printf '%s\n' "$probe_out" > "$d/prefix-shell-probes.txt"
   echo "[prefix-present] $(head -n 6 "$d/prefix-present-ls.txt" | tr '\n' '|' | cut -c1-240)"
-  echo "[prefix-shell-probes] sh_plain='${plain}' sh_libpath='${sh_lib}' sh_preload='${sh_pre}' bash_plain='${bash_plain}'"
+  echo "[prefix-shell-probes]:"
+  printf '%s\n' "$probe_out" | head -n 70 | cut -c1-220
 }
 
 capture_bootstrap_error_ui() {
@@ -213,6 +208,47 @@ capture_bootstrap_error_ui() {
     echo "[diag:$tag] notification highlights:"
     grep -a -i -E 'Termux|Crash|Bootstrap|Second Stage|exit|linker|symbol|not found' "$d/dumpsys-notification-$tag.txt" | head -n 12 | cut -c1-220 || true
   fi
+}
+
+manual_bootstrap_stage() {
+  local dir="$WORK/manual-bootstrap" idout app_uid app_gid
+  echo "== Manual bootstrap staging (diagnostic workaround) =="
+  if ! python3 scripts/manual-bootstrap-package.py "$APK_FILE" "$dir" > "$ART/manual-bootstrap-package.log" 2>&1; then
+    tail -n 20 "$ART/manual-bootstrap-package.log" 2>/dev/null | tr -d '\000' || true
+    fail "manual-bootstrap" "packaging embedded bootstrap failed"
+    exit 1
+  fi
+  cat "$ART/manual-bootstrap-package.log"
+  timeout 30 "$ADB" -s "$SERIAL" shell "rm -rf /data/local/tmp/mb /data/local/tmp/usr.tar.gz /data/data/com.termux/files/usr /data/data/com.termux/files/usr-staging /data/data/com.termux/files/home" >/dev/null 2>&1 || true
+  timeout 20 "$ADB" -s "$SERIAL" shell "mkdir -p /data/local/tmp/mb /data/data/com.termux/files" >/dev/null 2>&1 || true
+  timeout 90 "$ADB" -s "$SERIAL" push "$dir/bb/." /data/local/tmp/mb/ > "$ART/manual-push.log" 2>&1 || true
+  timeout 120 "$ADB" -s "$SERIAL" push "$dir/usr.tar.gz" /data/local/tmp/usr.tar.gz >> "$ART/manual-push.log" 2>&1 || true
+  timeout 180 "$ADB" -s "$SERIAL" shell "export LD_LIBRARY_PATH=/data/local/tmp/mb; chmod 755 /data/local/tmp/mb/busybox /data/local/tmp/mb/libandroid-support.so /data/local/tmp/mb/libandroid-compat.so; /data/local/tmp/mb/busybox gunzip -c /data/local/tmp/usr.tar.gz | /data/local/tmp/mb/busybox tar -C /data/data/com.termux/files -xf -" > "$ART/manual-extract.log" 2>&1 || true
+  if ! timeout 20 "$ADB" -s "$SERIAL" shell "test -x /data/data/com.termux/files/usr/bin/bash && echo MANUAL_USR_OK" 2>/dev/null | tr -d '\r' | grep -q MANUAL_USR_OK; then
+    echo "manual extraction failed:"
+    tail -n 20 "$ART/manual-extract.log" 2>/dev/null | tr -d '\000' || true
+    fail "manual-bootstrap" "busybox tar extraction failed; see artifacts/manual-extract.log"
+    exit 1
+  fi
+  idout="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux id" 2>/dev/null | tr -d '\r' || true)"
+  app_uid="$(printf '%s' "$idout" | sed -nE 's/^uid=([0-9]+).*/\1/p')"
+  app_gid="$(printf '%s' "$idout" | sed -nE 's/^.*gid=([0-9]+).*/\1/p')"
+  echo "staging owner ${app_uid:-?}:${app_gid:-?}"
+  if [ -n "$app_uid" ] && [ -n "$app_gid" ]; then
+    timeout 90 "$ADB" -s "$SERIAL" shell "export LD_LIBRARY_PATH=/data/local/tmp/mb; /data/local/tmp/mb/busybox mkdir -p /data/data/com.termux/files/home; /data/local/tmp/mb/busybox chown -R $app_uid:$app_gid /data/data/com.termux/files; /data/local/tmp/mb/busybox chmod 700 /data/data/com.termux/files /data/data/com.termux/files/usr /data/data/com.termux/files/home" > "$ART/manual-chown.log" 2>&1 || true
+  else
+    fail "manual-bootstrap" "could not determine app uid/gid from run-as"
+    exit 1
+  fi
+  timeout 150 "$ADB" -s "$SERIAL" shell "run-as com.termux /system/bin/sh -c 'LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib LD_PRELOAD=/data/data/com.termux/files/usr/lib/libandroid-compat.so:/data/data/com.termux/files/usr/lib/libtermux-exec-ld-preload.so /data/data/com.termux/files/usr/bin/sh /data/data/com.termux/files/usr/etc/termux/bootstrap/termux-bootstrap-second-stage.sh'" > "$ART/manual-second-stage.log" 2>&1 || true
+  tr -d '\000\r' < "$ART/manual-second-stage.log" | tail -n 25 | cut -c1-200 || true
+  if grep -aq 'Second stage completed successfully' "$ART/manual-second-stage.log"; then
+    pass "manual-second-stage" "embedded second-stage script completed with LD_LIBRARY_PATH + compat preload"
+  else
+    warn "manual-second-stage" "second-stage output did not show success marker; see artifacts/manual-second-stage.log"
+  fi
+  MANUAL_STAGED=1
+  info "bootstrap-mode" "manual pre-staged bootstrap from embedded zip (TermuxInstaller extraction/second-stage bypassed for diagnosis)"
 }
 
 enable_adb_root() {
@@ -631,6 +667,13 @@ else
   exit 1
 fi
 
+timeout 30 "$ADB" -s "$SERIAL" push scripts/emulator-bootstrap-probe.sh /data/local/tmp/termux-bootstrap-probe.sh > "$ART/push-probe.log" 2>&1 || true
+timeout 20 "$ADB" -s "$SERIAL" shell "chmod 644 /data/local/tmp/termux-bootstrap-probe.sh" >> "$ART/push-probe.log" 2>&1 || true
+
+if [ "$MANUAL_BOOTSTRAP" = "true" ] || [ "$MANUAL_BOOTSTRAP" = "1" ]; then
+  manual_bootstrap_stage
+fi
+
 # ---------------------------------------------------------------------------
 CURRENT_STAGE="activity-launch"
 echo "== Launching com.termux/.app.TermuxActivity =="
@@ -770,7 +813,11 @@ cat "$ART/bootstrap-files.txt" 2>/dev/null || true
 BOOT_FILES_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -x $PREFIX_DIR/bin/bash && test -x $PREFIX_DIR/bin/login && test -f $PREFIX_DIR/lib/libandroid-compat.so && echo BOOT_FILES_OK'" 2>&1 | tr -d '\r' || true)"
 case "$BOOT_FILES_CHECK" in
   *BOOT_FILES_OK*)
-    pass "bootstrap-extraction" "bash/login/libandroid-compat present after ${BOOTSTRAP_SECONDS}s; embedded bootstrap extracted by TermuxActivity"
+    if [ "$MANUAL_STAGED" = "1" ]; then
+      pass "bootstrap-extraction" "manual pre-staged prefix present after ${BOOTSTRAP_SECONDS}s (TermuxInstaller extraction/second-stage bypassed for diagnosis)"
+    else
+      pass "bootstrap-extraction" "bash/login/libandroid-compat present after ${BOOTSTRAP_SECONDS}s; embedded bootstrap extracted by TermuxActivity"
+    fi
     ;;
   *)
     fail "bootstrap-extraction" "bootstrap marker appeared earlier but bash/login/libandroid-compat are missing now"

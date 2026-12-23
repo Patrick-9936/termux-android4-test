@@ -33,6 +33,11 @@ on:
         required: false
         default: "2"
         type: string
+      manual_bootstrap:
+        description: Diagnostic workaround - pre-stage embedded bootstrap on the guest via adb instead of TermuxInstaller extraction/second-stage
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -56,6 +61,7 @@ jobs:
       BOOTSTRAP_STALL_SECONDS: ${{ inputs.bootstrap_stall_seconds }}
       REQUIRE_NETWORK_TESTS: ${{ inputs.require_network_tests }}
       EMULATOR_CORES: ${{ inputs.emulator_cores }}
+      MANUAL_BOOTSTRAP: ${{ inputs.manual_bootstrap }}
     steps:
       - name: Check out test harness
         uses: actions/checkout@v7
