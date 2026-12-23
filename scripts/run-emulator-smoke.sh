@@ -287,7 +287,7 @@ echo "== Starting emulator (software TCG, no KVM, API 17 ARM) =="
 "$EMULATOR" -avd "$AVD_NAME" -port 5554 \
   -no-window -no-audio -no-boot-anim -no-snapshot -no-accel \
   -gpu swiftshader_indirect -memory 1024 -cores "$EMULATOR_CORES" \
-  -netdelay none -netspeed full -no-metrics \
+  -netdelay none -netspeed full \
   -show-kernel -verbose \
   > "$ART/emulator.log" 2>&1 &
 EMU_PID=$!
