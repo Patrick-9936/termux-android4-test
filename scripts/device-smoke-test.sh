@@ -138,6 +138,29 @@ net_fail() {
   fi
 }
 have() { command -v "$1" >/dev/null 2>&1; }
+# v0.4 bootstrap coreutils `sleep`/`timeout` applets segfault on API 17, so
+# avoid them: use the system /system/bin/sleep and a shell timeout wrapper.
+SAFE_SLEEP="/system/bin/sleep"
+[ -x "$SAFE_SLEEP" ] || SAFE_SLEEP="sleep"
+sleep_safe() { "$SAFE_SLEEP" "$@" 2>/dev/null || true; }
+run_timeout() {
+  local secs="$1"; shift
+  "$@" &
+  local pid=$!
+  local i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge "$secs" ]; then
+      kill -TERM "$pid" 2>/dev/null
+      sleep_safe 1
+      kill -KILL "$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null
+      return 124
+    fi
+    sleep_safe 1
+    i=$((i + 1))
+  done
+  wait "$pid"
+}
 tmpfile() {
   mktemp "$TMPDIR/smoke.XXXXXX" 2>/dev/null || printf '%s/smoke.%s\n' "$TMPDIR" "$$"
 }
@@ -152,10 +175,10 @@ echo "Network mode: $NETWORK_MODE; test package: ${PACKAGE:-<none>}; expected SD
 section "1. Device and Android properties"
 # ---------------------------------------------------------------------------
 getprop_val() {
-  if have getprop; then
-    timeout 10 getprop "$1" 2>/dev/null | tr -d '\r' | head -n 1
-  elif [ -x /system/bin/getprop ]; then
-    timeout 10 /system/bin/getprop "$1" 2>/dev/null | tr -d '\r' | head -n 1
+  if [ -x /system/bin/getprop ]; then
+    run_timeout 10 /system/bin/getprop "$1" 2>/dev/null | tr -d '\r' | head -n 1
+  elif have getprop; then
+    run_timeout 10 getprop "$1" 2>/dev/null | tr -d '\r' | head -n 1
   fi
 }
 
@@ -230,7 +253,7 @@ fi
 
 echo "--- prefix layout ---"
 ls -ld "$PREFIX" "$PREFIX/bin" "$PREFIX/lib" "$PREFIX/etc" "$PREFIX/var" "$HOME" 2>&1 || true
-df -h "$PREFIX" 2>&1 || true
+df "$PREFIX" 2>&1 || true
 
 # ---------------------------------------------------------------------------
 section "3. Bootstrap binaries, libraries and symlinks"
@@ -270,18 +293,33 @@ info "symlinks in \$PREFIX/bin: $(find "$PREFIX/bin" -type l 2>/dev/null | wc -l
 info "sh -> $(readlink "$PREFIX/bin/sh" 2>/dev/null || echo '<not a symlink>')"
 
 echo "--- binary versions ---"
-info "bash: $(timeout 15 "$PREFIX/bin/bash" --version 2>&1 | head -n 1)"
-info "apt: $(timeout 15 "$PREFIX/bin/apt" --version 2>&1 | head -n 1)"
-info "dpkg: $(timeout 15 "$PREFIX/bin/dpkg" --version 2>&1 | head -n 1 | tr '\n' ' ')"
-info "curl: $(timeout 15 "$PREFIX/bin/curl" --version 2>&1 | head -n 1)"
-info "installed packages: $(timeout 30 dpkg -l 2>/dev/null | grep -c '^ii')"
+info "bash: $(run_timeout 15 "$PREFIX/bin/bash" --version 2>&1 | head -n 1)"
+info "apt: $(run_timeout 15 "$PREFIX/bin/apt" --version 2>&1 | head -n 1)"
+info "dpkg: $(run_timeout 15 "$PREFIX/bin/dpkg" --version 2>&1 | head -n 1 | tr '\n' ' ')"
+info "curl: $(run_timeout 15 "$PREFIX/bin/curl" --version 2>&1 | head -n 1)"
+info "installed packages: $(run_timeout 30 dpkg -l 2>/dev/null | grep -c '^ii')"
+info "nano: $(run_timeout 15 nano --version 2>&1 | head -n 1)"
+info "unzip: $(run_timeout 15 unzip -v 2>&1 | head -n 1)"
+info "busybox: $(run_timeout 15 busybox 2>&1 | head -n 1)"
+info "patch: $(run_timeout 15 patch --version 2>&1 | head -n 1)"
+for tool in nano unzip busybox patch; do
+  if have "$tool" && run_timeout 15 "$tool" --version >/dev/null 2>&1; then
+    pass "$tool runs"
+  elif have "$tool" && run_timeout 15 "$tool" -v >/dev/null 2>&1; then
+    pass "$tool runs"
+  elif [ "$tool" = "busybox" ] && have busybox && run_timeout 15 busybox true >/dev/null 2>&1; then
+    pass "busybox runs"
+  else
+    warn "$tool did not run (missing or nonzero exit)"
+  fi
+done
 
-if timeout 30 "$PREFIX/bin/bash" -c 'echo ok; exit 0' >/dev/null 2>&1; then
+if run_timeout 30 "$PREFIX/bin/bash" -c 'echo ok; exit 0' >/dev/null 2>&1; then
   pass "prefix bash executes a command"
 else
   fail "prefix bash failed to execute a command"
 fi
-if timeout 30 "$PREFIX/bin/dpkg" --audit >"$TMPDIR/dpkg-audit.txt" 2>&1; then
+if run_timeout 30 "$PREFIX/bin/dpkg" --audit >"$TMPDIR/dpkg-audit.txt" 2>&1; then
   pass "dpkg --audit clean"
 else
   warn "dpkg --audit reported issues: $(head -c 300 "$TMPDIR/dpkg-audit.txt" | tr '\n' ' ')"
@@ -304,7 +342,7 @@ if [ "$NETWORK_MODE" = "skip" ]; then
   skip "network tests skipped (--skip-network)"
 else
   if have ping; then
-    ping_out="$(timeout 20 ping -c 2 8.8.8.8 2>&1)"
+    ping_out="$(run_timeout 20 ping -c 2 8.8.8.8 2>&1)"
     ping_rc=$?
     printf '%s\n' "$ping_out" | tail -n 4
     if [ "$ping_rc" -eq 0 ]; then
@@ -317,7 +355,7 @@ else
   fi
 
   curl_file="$(tmpfile)"
-  curl_out="$(timeout 60 curl -fsSL --connect-timeout 20 --max-time 45 \
+  curl_out="$(run_timeout 60 curl -fsSL --connect-timeout 20 --max-time 45 \
     -o /dev/null \
     -w 'http_code=%{http_code} time_total=%{time_total} ssl_verify_result=%{ssl_verify_result}' \
     https://patrick-9936.github.io/termux-packages-android4/apt/dists/stable/Release 2>&1)"
@@ -338,7 +376,7 @@ if [ "$NETWORK_MODE" = "skip" ]; then
   skip "apt update skipped (--skip-network)"
 else
   apt_log="$TMPDIR/smoke-apt-update.log"
-  DEBIAN_FRONTEND=noninteractive timeout 300 apt update </dev/null 2>&1 | tee "$apt_log"
+  DEBIAN_FRONTEND=noninteractive run_timeout 300 apt update </dev/null 2>&1 | tee "$apt_log"
   apt_rc=${PIPESTATUS[0]}
   if [ "$apt_rc" -eq 0 ]; then
     pass "apt update (exit 0)"
@@ -358,7 +396,7 @@ elif [ -z "$PACKAGE" ]; then
   skip "no package requested"
 else
   pkg_log="$TMPDIR/smoke-pkg-install.log"
-  DEBIAN_FRONTEND=noninteractive timeout 600 pkg install -y "$PACKAGE" </dev/null 2>&1 | tee "$pkg_log"
+  DEBIAN_FRONTEND=noninteractive run_timeout 600 pkg install -y "$PACKAGE" </dev/null 2>&1 | tee "$pkg_log"
   pkg_rc=${PIPESTATUS[0]}
   if [ "$pkg_rc" -eq 0 ]; then
     pass "pkg install -y $PACKAGE (exit 0)"
@@ -367,9 +405,9 @@ else
   fi
   rm -f "$pkg_log"
 
-  if timeout 30 dpkg -s "$PACKAGE" 2>/dev/null | grep -q '^Status: install ok installed'; then
+  if run_timeout 30 dpkg -s "$PACKAGE" 2>/dev/null | grep -q '^Status: install ok installed'; then
     pass "dpkg reports $PACKAGE installed"
-    info "dpkg version: $(timeout 30 dpkg -s "$PACKAGE" 2>/dev/null | grep '^Version:' | head -n 1)"
+    info "dpkg version: $(run_timeout 30 dpkg -s "$PACKAGE" 2>/dev/null | grep '^Version:' | head -n 1)"
   else
     net_fail "dpkg status for $PACKAGE is not 'install ok installed'"
   fi
@@ -377,18 +415,18 @@ else
   case "$PACKAGE" in
     ncurses-utils)
       if have tput; then
-        tput_v="$(timeout 20 tput -V 2>&1)"; tput_rc=$?
+        tput_v="$(run_timeout 20 tput -V 2>&1)"; tput_rc=$?
         printf 'tput -V -> %s\n' "$tput_v"
         if [ "$tput_rc" -eq 0 ]; then pass "tput -V runs"; else fail "tput -V failed (exit $tput_rc)"; fi
-        tput_c="$(timeout 20 tput -T xterm colors 2>&1)"; tput_crc=$?
+        tput_c="$(run_timeout 20 tput -T xterm colors 2>&1)"; tput_crc=$?
         printf 'tput -T xterm colors -> %s\n' "$tput_c"
         if [ "$tput_crc" -eq 0 ]; then pass "tput reads terminfo database"; else fail "tput failed to read terminfo (exit $tput_crc)"; fi
       else
         fail "tput not found in PATH after installing ncurses-utils"
       fi
       if have infocmp; then
-        info "infocmp -V -> $(timeout 20 infocmp -V 2>&1 | head -n 1)"
-        if timeout 20 infocmp -V >/dev/null 2>&1; then pass "infocmp -V runs"; else fail "infocmp -V failed"; fi
+        info "infocmp -V -> $(run_timeout 20 infocmp -V 2>&1 | head -n 1)"
+        if run_timeout 20 infocmp -V >/dev/null 2>&1; then pass "infocmp -V runs"; else fail "infocmp -V failed"; fi
       else
         fail "infocmp not found in PATH after installing ncurses-utils"
       fi
@@ -406,7 +444,7 @@ section "7. logcat (if readable)"
 if have logcat; then
   lc_out="$(tmpfile)"
   lc_err="$(tmpfile)"
-  if timeout 25 logcat -d >"$lc_out" 2>"$lc_err"; then
+  if run_timeout 25 logcat -d >"$lc_out" 2>"$lc_err"; then
     lc_lines="$(wc -l < "$lc_out" | tr -d ' ')"
     pass "logcat -d readable ($lc_lines lines)"
     echo "--- recent Termux / crash-related logcat lines ---"
@@ -429,7 +467,7 @@ export_ascii_report() {
     echo "WARN: no report file to export"
     return 0
   fi
-  sleep 1
+  sleep_safe 1
   mkdir -p "$EXPORT_DIR" 2>/dev/null || true
   if [ -d "$EXPORT_DIR" ] && [ -w "$EXPORT_DIR" ]; then
     if tr -cd '\11\12\15\40-\176' < "$REPORT_FILE" > "$EXPORT_FILE.tmp" 2>/dev/null && mv "$EXPORT_FILE.tmp" "$EXPORT_FILE" 2>/dev/null; then
