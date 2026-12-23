@@ -17,18 +17,18 @@ Smoke-test harness for the Termux Android 4.2.2 (API 17) port
 
 - **Static audit: PASS.** `libtermux.so` and all 135 bootstrap ELFs contain
   **0 NEON instructions**; APK metadata/bootstrap/symlink/ARM-ELF checks pass.
-  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51465736707
+  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51467135000
   (`v0.3` fails the same audit with 6 NEON in `libtermux.so` + 1064 across 14
   bootstrap ELFs, so regressions are caught).
 - **Emulator default path (real TermuxInstaller extraction + second stage): PASS.**
-  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51465729344
-  — Overall **PASSED** in 193 s, boot 51 s, bootstrap extraction 26 s, second
+  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51467128162
+  — Overall **PASSED** in 213 s, boot 51 s, bootstrap extraction 27 s, second
   stage ran from the app (no "Unable to install bootstrap", no linker errors),
   interactive prefix shell/login process alive (`terminal-session-process` PASS),
-  foreground TermuxActivity, app process alive.
-  `device-smoke-test.sh`: **PASS=42 FAIL=0 WARN=1** (only WARN is emulator's
-  missing `/dev/log/main`, plus optional `/sdcard/Download` export skipped on
-  emulator). Verified: bash 5.0.11, apt/dpkg/curl, `nano 4.6`, `unzip 6.00`,
+  foreground TermuxActivity, app process alive. 0 tombstones, empty crash log.
+  `device-smoke-test.sh`: **PASS=41 FAIL=0 WARN=2** (WARNs: ICMP ping blocked
+  by emulator NAT and missing `/dev/log/main`; optional `/sdcard/Download`
+  export skipped on emulator). Verified: bash 5.0.11, apt/dpkg/curl, `nano 4.6`, `unzip 6.00`,
   `busybox 1.31.1`, `patch 2.7.6`, coreutils `sleep 0.1`, `timeout 1 true`,
   `timeout 1 /system/bin/sleep 5` → exit 124, ping, HTTPS (`http_code=200
   ssl_verify_result=0`), `apt update`, `pkg install -y ncurses-utils`
