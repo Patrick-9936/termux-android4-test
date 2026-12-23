@@ -24,6 +24,8 @@ fi
 PACKAGE="${SMOKE_PACKAGE:-ncurses-utils}"
 NETWORK_MODE="${SMOKE_NETWORK_MODE:-require}"   # require | optional | skip
 REPORT_DIR="${SMOKE_REPORT_DIR:-$HOME}"
+EXPORT_DIR="${SMOKE_EXPORT_DIR:-/sdcard/Download}"
+EXPORT_FILE="$EXPORT_DIR/termux-smoke.txt"
 EXPECT_SDK="${EXPECT_SDK:-17}"
 
 usage() {
@@ -36,10 +38,13 @@ Options:
   --optional-network   Run network / apt tests, but report failures as WARN and do not fail exit status
   --skip-network       Skip network, apt update and pkg install tests
   --report-dir DIR     Directory for the saved report (default: $HOME)
+  --export-dir DIR     Also write an ASCII copy to DIR/termux-smoke.txt (default: /sdcard/Download)
+  --no-export          Do not write the /sdcard/Download/termux-smoke.txt copy
   --help               Show this help
 EOF
 }
 
+EXPORT=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --package)
@@ -58,6 +63,13 @@ while [ $# -gt 0 ]; do
       REPORT_DIR="$2"; shift 2 ;;
     --report-dir=*)
       REPORT_DIR="${1#*=}"; shift ;;
+    --export-dir)
+      [ $# -ge 2 ] || { echo "ERROR: --export-dir needs a value" >&2; exit 2; }
+      EXPORT_DIR="$2"; EXPORT_FILE="$EXPORT_DIR/termux-smoke.txt"; shift 2 ;;
+    --export-dir=*)
+      EXPORT_DIR="${1#*=}"; EXPORT_FILE="$EXPORT_DIR/termux-smoke.txt"; shift ;;
+    --no-export)
+      EXPORT=0; shift ;;
     --help|-h)
       usage; exit 0 ;;
     *)
@@ -411,6 +423,23 @@ fi
 # ---------------------------------------------------------------------------
 section "Summary"
 # ---------------------------------------------------------------------------
+export_ascii_report() {
+  [ "$EXPORT" = "1" ] || return 0
+  if [ -z "${REPORT_FILE:-}" ] || [ ! -r "$REPORT_FILE" ]; then
+    echo "WARN: no report file to export"
+    return 0
+  fi
+  sleep 1
+  mkdir -p "$EXPORT_DIR" 2>/dev/null || true
+  if [ -d "$EXPORT_DIR" ] && [ -w "$EXPORT_DIR" ]; then
+    if tr -cd '\11\12\15\40-\176' < "$REPORT_FILE" > "$EXPORT_FILE.tmp" 2>/dev/null && mv "$EXPORT_FILE.tmp" "$EXPORT_FILE" 2>/dev/null; then
+      echo "ASCII report exported: $EXPORT_FILE ($(wc -c < "$EXPORT_FILE" 2>/dev/null | tr -d ' ') bytes)"
+      return 0
+    fi
+  fi
+  echo "WARN: could not write $EXPORT_FILE (export skipped; see $REPORT_FILE)"
+}
+
 echo "PASS=$PASS FAIL=$FAIL WARN=$WARN SKIP=$SKIP"
 echo "Finished: $(date 2>/dev/null || echo unknown)"
 if [ "$FAIL" -eq 0 ]; then
@@ -420,9 +449,11 @@ if [ "$FAIL" -eq 0 ]; then
     echo "RESULT: PASS"
   fi
   if [ -n "${REPORT_FILE:-}" ]; then echo "Report saved: $REPORT_FILE"; fi
+  export_ascii_report
   exit 0
 else
   echo "RESULT: FAIL ($FAIL failed check(s))"
   if [ -n "${REPORT_FILE:-}" ]; then echo "Report saved: $REPORT_FILE"; fi
+  export_ascii_report
   exit 1
 fi
