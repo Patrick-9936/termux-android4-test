@@ -187,7 +187,7 @@ dump_prefix_present() {
   printf '%s\n' "$probe_out" > "$d/prefix-shell-probes.txt"
   echo "[prefix-present] $(head -n 6 "$d/prefix-present-ls.txt" | tr '\n' '|' | cut -c1-240)"
   echo "[prefix-shell-probes]:"
-  printf '%s\n' "$probe_out" | head -n 70 | cut -c1-220
+  printf '%s\n' "$probe_out" | head -n 160 | cut -c1-200
 }
 
 capture_bootstrap_error_ui() {
