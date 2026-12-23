@@ -28,7 +28,7 @@ Smoke-test harness for the Termux Android 4.2.2 (API 17) port
   and `nano`/`unzip`/`busybox`/`patch` all pass (`PASS=39 FAIL=0 WARN=1`).
 - **Default TermuxInstaller path: still fails at second-stage — app bug (below).**
   Latest default run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51451663474
-  (132 s; fails fast with `prefix/progress` disappearance and UI dump "Unable to install bootstrap").
+  (132 s; fails fast with `usr`/`usr-staging` disappearance and UI dump "Unable to install bootstrap").
   (Static v0.4 audit run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51449635269 — success in 37 s.)
   `TermuxActivity` extracts the prefix, then `TermuxShellEnvironmentClient`
   launches the second-stage script through `$PREFIX/bin/sh` without
