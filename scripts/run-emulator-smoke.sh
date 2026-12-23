@@ -669,6 +669,14 @@ fi
 
 timeout 30 "$ADB" -s "$SERIAL" push scripts/emulator-bootstrap-probe.sh /data/local/tmp/termux-bootstrap-probe.sh > "$ART/push-probe.log" 2>&1 || true
 timeout 20 "$ADB" -s "$SERIAL" shell "chmod 644 /data/local/tmp/termux-bootstrap-probe.sh" >> "$ART/push-probe.log" 2>&1 || true
+timeout 30 "$ADB" -s "$SERIAL" push scripts/run-with-groups.armv7 /data/local/tmp/run-with-groups >> "$ART/push-probe.log" 2>&1 || true
+timeout 20 "$ADB" -s "$SERIAL" shell "chmod 755 /data/local/tmp/run-with-groups" >> "$ART/push-probe.log" 2>&1 || true
+APP_UID="$(tr -d '\r' < "$ART/package-dump.txt" 2>/dev/null | sed -nE 's/^ *userId=([0-9]+).*/\1/p' | head -n 1 || true)"
+APP_GIDS="$(tr -d '\r' < "$ART/package-dump.txt" 2>/dev/null | sed -nE 's/^ *userId=[0-9]+ gids=\[([0-9][0-9, ]*)\].*/\1/p' | head -n 1 | tr -d ' ' || true)"
+[ -n "$APP_UID" ] || APP_UID="$(sed -nE 's/^uid=([0-9]+).*/\1/p' "$ART/run-as-check.txt" 2>/dev/null | head -n 1 || true)"
+HELPER_CHECK="$(timeout 20 "$ADB" -s "$SERIAL" shell "/data/local/tmp/run-with-groups ${APP_UID:-10047} ${APP_UID:-10047} ${APP_GIDS:-3003} /system/bin/id" 2>&1 | tr -d '\r' | head -n 3 | tr '\n' ' ' | cut -c1-220 || true)"
+printf '%s\n' "app_uid=${APP_UID:-?} app_gids=${APP_GIDS:-?} helper_check=${HELPER_CHECK}" > "$ART/run-with-groups-check.txt"
+echo "run-with-groups check: $HELPER_CHECK"
 
 if [ "$MANUAL_BOOTSTRAP" = "true" ] || [ "$MANUAL_BOOTSTRAP" = "1" ]; then
   manual_bootstrap_stage
@@ -852,7 +860,14 @@ NET_FLAG="--require-network"
 if [ "$REQUIRE_NETWORK" = "false" ] || [ "$REQUIRE_NETWORK" = "0" ]; then
   NET_FLAG="--optional-network"
 fi
-SMOKE_CMD="run-as com.termux sh /data/local/tmp/termux-prefix-wrapper.sh --package ncurses-utils $NET_FLAG"
+# run-as drops supplementary groups (notably 3003/inet), and API 17's paranoid
+# network blocks AF_INET/DNS without that group. Use the static helper as root
+# to set the app's uid/gid/gids from the package dump before running the wrapper.
+if [ -n "$APP_UID" ] && [ -n "$HELPER_CHECK" ] && printf '%s' "$HELPER_CHECK" | grep -q "uid=${APP_UID}"; then
+  SMOKE_CMD="/data/local/tmp/run-with-groups $APP_UID $APP_UID ${APP_GIDS:-3003} /system/bin/sh /data/local/tmp/termux-prefix-wrapper.sh --package ncurses-utils $NET_FLAG"
+else
+  SMOKE_CMD="run-as com.termux sh /data/local/tmp/termux-prefix-wrapper.sh --package ncurses-utils $NET_FLAG"
+fi
 echo "\$ adb shell $SMOKE_CMD"
 timeout 1800 "$ADB" -s "$SERIAL" shell "$SMOKE_CMD" > "$ART/prefix-smoke.log" 2>&1
 SMOKE_RC=$?
