@@ -1,0 +1,62 @@
+name: API 17 emulator NEON probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  neon-probe:
+    name: Probe API 17 ARM emulator CPU/kernel variants for userspace VFP/NEON support
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_SDK_ROOT: ${{ github.workspace }}/android-sdk
+      ANDROID_HOME: ${{ github.workspace }}/android-sdk
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android/avd
+    steps:
+      - name: Check out test harness
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17 for sdkmanager
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install host dependencies
+        run: bash scripts/install-host-deps.sh
+
+      - name: Install Android SDK, pinned emulator 34.1.19 and API 17 ARM image
+        run: bash scripts/setup-sdk.sh
+
+      - name: Fetch API 22 ARM kernel for cross-kernel probe
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sys22.zip" \
+            "https://dl.google.com/android/repository/sys-img/android/armeabi-v7a-22_r02.zip"
+          mkdir -p "$RUNNER_TEMP/api22"
+          unzip -j -o -q "$RUNNER_TEMP/sys22.zip" 'armeabi-v7a/kernel-ranchu' -d "$RUNNER_TEMP/api22"
+          rm -f "$RUNNER_TEMP/sys22.zip"
+          ls -la "$RUNNER_TEMP/api22"
+          echo "API22_KERNEL=$RUNNER_TEMP/api22/kernel-ranchu" >> "$GITHUB_ENV"
+
+      - name: Run CPU/kernel variants probe
+        run: bash scripts/probe-emulator-variants.sh
+
+      - name: Upload probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: api17-neon-probe-${{ github.run_id }}
+          path: artifacts/probe/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f artifacts/probe/summary.md ]; then
+            cat artifacts/probe/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
