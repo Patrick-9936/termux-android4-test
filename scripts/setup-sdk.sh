@@ -42,6 +42,7 @@ echo "== Install platform-tools, API 17 armeabi-v7a system image, and emulator p
 # pinned 34.1.19 archive below.
 if ! "$SDKMANAGER" --sdk_root="$SDK" --install \
   "platform-tools" \
+  "platforms;android-17" \
   "emulator" \
   "system-images;android-17;default;armeabi-v7a" > "$TMP/sdkmanager.log" 2>&1; then
   echo "sdkmanager install failed:"
