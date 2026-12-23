@@ -314,6 +314,27 @@ for tool in nano unzip busybox patch; do
   fi
 done
 
+# coreutils sleep/timeout regression checks (v0.4 bootstrap segfaulted on API 17)
+if run_timeout 10 "$PREFIX/bin/sleep" 0.1 >/dev/null 2>&1; then
+  pass "coreutils sleep 0.1"
+else
+  fail "coreutils sleep 0.1 failed"
+fi
+if run_timeout 10 "$PREFIX/bin/timeout" 1 true >/dev/null 2>&1; then
+  pass "coreutils timeout 1 true"
+else
+  fail "coreutils timeout 1 true failed"
+fi
+SLEEP_FOR_TIMEOUT="/bin/sleep"
+[ -x "$SLEEP_FOR_TIMEOUT" ] || SLEEP_FOR_TIMEOUT="/system/bin/sleep"
+run_timeout 10 "$PREFIX/bin/timeout" 1 "$SLEEP_FOR_TIMEOUT" 5 >/dev/null 2>&1
+t124_rc=$?
+if [ "$t124_rc" -eq 124 ]; then
+  pass "coreutils timeout 1 $SLEEP_FOR_TIMEOUT 5 exits 124"
+else
+  fail "coreutils timeout 1 $SLEEP_FOR_TIMEOUT 5 exit=$t124_rc (expected 124)"
+fi
+
 if run_timeout 30 "$PREFIX/bin/bash" -c 'echo ok; exit 0' >/dev/null 2>&1; then
   pass "prefix bash executes a command"
 else
