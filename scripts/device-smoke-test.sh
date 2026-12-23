@@ -143,6 +143,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 SAFE_SLEEP="/system/bin/sleep"
 [ -x "$SAFE_SLEEP" ] || SAFE_SLEEP="sleep"
 sleep_safe() { "$SAFE_SLEEP" "$@" 2>/dev/null || true; }
+take_first_line() { local s; s="$(cat)"; printf '%s' "${s%%$'\n'*}"; }
 run_timeout() {
   local secs="$1"; shift
   "$@" &
@@ -293,15 +294,15 @@ info "symlinks in \$PREFIX/bin: $(find "$PREFIX/bin" -type l 2>/dev/null | wc -l
 info "sh -> $(readlink "$PREFIX/bin/sh" 2>/dev/null || echo '<not a symlink>')"
 
 echo "--- binary versions ---"
-info "bash: $(run_timeout 15 "$PREFIX/bin/bash" --version 2>&1 | head -n 1)"
-info "apt: $(run_timeout 15 "$PREFIX/bin/apt" --version 2>&1 | head -n 1)"
-info "dpkg: $(run_timeout 15 "$PREFIX/bin/dpkg" --version 2>&1 | head -n 1 | tr '\n' ' ')"
-info "curl: $(run_timeout 15 "$PREFIX/bin/curl" --version 2>&1 | head -n 1)"
+info "bash: $(run_timeout 15 "$PREFIX/bin/bash" --version 2>&1 | take_first_line)"
+info "apt: $(run_timeout 15 "$PREFIX/bin/apt" --version 2>&1 | take_first_line)"
+info "dpkg: $(run_timeout 15 "$PREFIX/bin/dpkg" --version 2>&1 | take_first_line | tr '\n' ' ')"
+info "curl: $(run_timeout 15 "$PREFIX/bin/curl" --version 2>&1 | take_first_line)"
 info "installed packages: $(run_timeout 30 dpkg -l 2>/dev/null | grep -c '^ii')"
-info "nano: $(run_timeout 15 nano --version 2>&1 | head -n 1)"
-info "unzip: $(run_timeout 15 unzip -v 2>&1 | head -n 1)"
-info "busybox: $(run_timeout 15 busybox 2>&1 | head -n 1)"
-info "patch: $(run_timeout 15 patch --version 2>&1 | head -n 1)"
+info "nano: $(run_timeout 15 nano --version 2>&1 | take_first_line)"
+info "unzip: $(run_timeout 15 unzip -v 2>&1 | take_first_line)"
+info "busybox: $(run_timeout 15 busybox 2>&1 | take_first_line)"
+info "patch: $(run_timeout 15 patch --version 2>&1 | take_first_line)"
 for tool in nano unzip busybox patch; do
   if have "$tool" && run_timeout 15 "$tool" --version >/dev/null 2>&1; then
     pass "$tool runs"
@@ -446,7 +447,7 @@ else
         fail "tput not found in PATH after installing ncurses-utils"
       fi
       if have infocmp; then
-        info "infocmp -V -> $(run_timeout 20 infocmp -V 2>&1 | head -n 1)"
+        info "infocmp -V -> $(run_timeout 20 infocmp -V 2>&1 | take_first_line)"
         if run_timeout 20 infocmp -V >/dev/null 2>&1; then pass "infocmp -V runs"; else fail "infocmp -V failed"; fi
       else
         fail "infocmp not found in PATH after installing ncurses-utils"

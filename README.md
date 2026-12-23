@@ -13,36 +13,36 @@ Smoke-test harness for the Termux Android 4.2.2 (API 17) port
    the real Samsung SM-T110 (or via root helper on the emulator) and saves an
    ASCII report to `/sdcard/Download/termux-smoke.txt`.
 
-## Current status — android4-v0.4 (2026-12-23)
+## Current status — android4-v0.5 (2026-12-23)
 
 - **Static audit: PASS.** `libtermux.so` and all 135 bootstrap ELFs contain
-  **0 NEON instructions** (`api17` note, ARM ELF, bootstrap metadata and
-  `SYMLINKS.txt` checks pass). `v0.3` fails the same audit (6 NEON in
-  `libtermux.so` + 1064 NEON across 14 bootstrap ELFs), so the scan catches
-  regressions.
-- **Emulator + bootstrap + apt/pkg: PASS using the diagnostic manual-staging
-  option** (`manual_bootstrap=true`, run
-  https://github.com/Patrick-9936/termux-android4-test/actions/runs/51448392589):
-  boot 51 s TCG, APK install, embedded second-stage script completed, Termux
-  prefix shell, `apt update`, `pkg install -y ncurses-utils`, `tput`/`infocmp`
-  and `nano`/`unzip`/`busybox`/`patch` all pass (`PASS=39 FAIL=0 WARN=1`).
-- **Default TermuxInstaller path: still fails at second-stage — app bug (below).**
-  Latest default run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51451663474
-  (132 s; fails fast with `usr`/`usr-staging` disappearance and UI dump "Unable to install bootstrap").
-  (Static v0.4 audit run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51449635269 — success in 37 s.)
-  `TermuxActivity` extracts the prefix, then `TermuxShellEnvironmentClient`
-  launches the second-stage script through `$PREFIX/bin/sh` without
-  `LD_LIBRARY_PATH`. API 17 bionic ignores `DT_RUNPATH` (supported only from
-  API 24), so `dash` cannot load `libandroid-support.so`; TermuxInstaller
-  treats the failed command as fatal, shows "Unable to install bootstrap" and
-  deletes `files/usr`. The same env gap affects the interactive login session
-  (no login/bash process is spawned; `terminal-session-process` WARN).
-- **v0.4 bootstrap coreutils bug:** `bin/sleep` and `bin/timeout` (symlinks to
-  `coreutils`) segfault with exit 139 on API 17, with or without
-  `LD_LIBRARY_PATH` / `libandroid-compat.so` / `libtermux-exec-ld-preload.so`.
-  `/system/bin/sleep` works, and `nano`/`unzip`/`patch`/`busybox`/`bash`/`apt`/
-  `dpkg`/`curl` work. The device smoke script works around this with a shell
-  timeout wrapper and `/system/bin/sleep`.
+  **0 NEON instructions**; APK metadata/bootstrap/symlink/ARM-ELF checks pass.
+  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51465736707
+  (`v0.3` fails the same audit with 6 NEON in `libtermux.so` + 1064 across 14
+  bootstrap ELFs, so regressions are caught).
+- **Emulator default path (real TermuxInstaller extraction + second stage): PASS.**
+  Run: https://github.com/Patrick-9936/termux-android4-test/actions/runs/51465729344
+  — Overall **PASSED** in 193 s, boot 51 s, bootstrap extraction 26 s, second
+  stage ran from the app (no "Unable to install bootstrap", no linker errors),
+  interactive prefix shell/login process alive (`terminal-session-process` PASS),
+  foreground TermuxActivity, app process alive.
+  `device-smoke-test.sh`: **PASS=42 FAIL=0 WARN=1** (only WARN is emulator's
+  missing `/dev/log/main`, plus optional `/sdcard/Download` export skipped on
+  emulator). Verified: bash 5.0.11, apt/dpkg/curl, `nano 4.6`, `unzip 6.00`,
+  `busybox 1.31.1`, `patch 2.7.6`, coreutils `sleep 0.1`, `timeout 1 true`,
+  `timeout 1 /system/bin/sleep 5` → exit 124, ping, HTTPS (`http_code=200
+  ssl_verify_result=0`), `apt update`, `pkg install -y ncurses-utils`
+  (`6.1.20190511-8`), `tput -V`, `tput -T xterm colors` → 8, `infocmp -V`.
+- **v0.4 blockers fixed in v0.5:**
+  - App `TermuxShellUtils.buildEnvironment()` (commit 66f9aa5) now exports
+    `LD_LIBRARY_PATH=$PREFIX/lib` and
+    `LD_PRELOAD=libandroid-compat.so:libtermux-exec-ld-preload.so`; API 17
+    bionic ignores `DT_RUNPATH` (supported only from API 24), which previously
+    made `$PREFIX/bin/sh` fail to load `libandroid-support.so` during second
+    stage and broke interactive login.
+  - Bootstrap `coreutils` 8.31-6 fixes the `sleep`/`timeout` SIGSEGV
+    (`strtold/strtod` recursion); all preload combinations in
+    `prefix-shell-probes.txt` return RC=0.
 - **Emulator clock / TLS:** the API 17 AVD has no working RTC and boots at
   1970-01-01, so HTTPS fails with `certificate is not yet valid` until the
   harness runs `scripts/set-time.armv7` (settimeofday from runner epoch).
@@ -51,55 +51,32 @@ Smoke-test harness for the Termux Android 4.2.2 (API 17) port
   `scripts/run-with-groups.armv7` (runs as root, sets app uid/gid/gids from
   `dumpsys package`, then execs the wrapper) so the smoke test runs with the
   real app credentials (`groups=1015,1028,3003,10047`).
-
-### Fix needed in `termux-app-android4` (blocking default emulator path)
-
-`termux-shared/src/main/java/com/termux/shared/shell/TermuxShellUtils.java`,
-`buildEnvironment()`: add the API 17 runtime env before starting TermuxTask /
-TermuxSession processes:
-
-```java
-environment.add("LD_LIBRARY_PATH=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib");
-environment.add("LD_PRELOAD=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib/libandroid-compat.so:"
-    + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib/libtermux-exec-ld-preload.so");
-```
-
-Probe evidence (`scripts/emulator-bootstrap-probe.sh`, artifacts
-`diag/prefix-shell-probes.txt`):
-
-- plain `$PREFIX/bin/sh`: `soinfo_link_image(linker.cpp:1635): could not load
-  library "libandroid-support.so" needed by ".../usr/bin/sh"; ... not found`
-- with `LD_LIBRARY_PATH=$PREFIX/lib`: `SH_LIBPATH_OK` (also `BASH_LIBPATH_OK`,
-  `dpkg --version` works)
-- with compat+termux-exec preload: `SH_COMPAT_OK`, `SH_BOTH_OK`, `apt`/`curl`
-  work identically with or without preloads.
-
-### Fix needed in bootstrap/coreutils (v0.4)
-
-`/data/data/com.termux/files/usr/bin/sleep 1` and
-`/data/data/com.termux/files/usr/bin/timeout 2 /system/bin/sh -c 'echo ok'`
-die with SIGSEGV (exit 139) on API 17 in every preload combination. Rebuild or
-patch `coreutils` (or restore working `sleep`/`timeout` applets); until then
-scripts must use `/system/bin/sleep` + a shell timeout or busybox.
+- **`manual_bootstrap=true`** remains available as a diagnostic bypass (used
+  for v0.4 before the app env fix; default `false` is the full real path and
+  passes on v0.5).
+- **Logcat:** the API 17 image has no `/dev/log/main`, so `adb logcat` cannot
+  open the log device; crash evidence is collected via root tombstones,
+  dropbox, `$HOME/crash_log.md`, and UI dumps. v0.5 run: no app crashes,
+  `crash-log.md` empty; tombstones 0 after avoiding `head -n 1` SIGPIPE pipes.
 
 ## Emulator NEON note
 
 The API 17 ARM emulator image still has **no NEON** (`/proc/cpuinfo` lacks
 `neon`; ARM and Thumb NEON probe binaries print `Illegal instruction`; VFP
 works; `-qemu -cpu max` does not help; legacy `kernel-qemu` 3.4.67 is rejected
-by emulator 34's backend which requires kernel >= 3.10). v0.4 avoids NEON in
+by emulator 34's backend which requires kernel >= 3.10). v0.4/v0.5 avoid NEON in
 both `libtermux.so` and bootstrap, so this is no longer a blocker. Probe
 results: run https://github.com/Patrick-9936/termux-android4-test/actions/runs/51416158002.
 
 ## Run the emulator test
 
 ```sh
-# default android4-v0.4 (real TermuxInstaller path)
+# default android4-v0.5 (real TermuxInstaller path)
 gh workflow run emulator-smoke.yml -R Patrick-9936/termux-android4-test
 
-# diagnostic: pre-stage embedded bootstrap via adb (bypasses the app second-stage env bug)
+# diagnostic alternative: pre-stage embedded bootstrap via adb (manual_bootstrap=true)
 gh workflow run emulator-smoke.yml -R Patrick-9936/termux-android4-test \
-  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk' \
+  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.5/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk' \
   -f manual_bootstrap=true
 
 gh run list -R Patrick-9936/termux-android4-test --workflow emulator-smoke.yml -L 3
@@ -110,7 +87,7 @@ Inputs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `apk_url` | v0.4 release asset | APK to download, install and test (debuggable, armv7) |
+| `apk_url` | v0.5 release asset | APK to download, install and test (debuggable, armv7) |
 | `boot_timeout_seconds` | `2700` | Max wait for `sys.boot_completed=1` (actual ~40–60 s) |
 | `bootstrap_timeout_seconds` | `900` | Hard max wait for bootstrap extraction |
 | `bootstrap_stall_seconds` | `240` | Fail early if no prefix appears and process is dead/service-only |
@@ -150,7 +127,7 @@ because `/dev/log/main` is absent).
 gh workflow run static-apk-smoke.yml -R Patrick-9936/termux-android4-test
 # with a specific APK:
 gh workflow run static-apk-smoke.yml -R Patrick-9936/termux-android4-test \
-  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk'
+  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.5/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk'
 ```
 
 Locally (Python 3, `capstone`, `aapt2` in PATH or `--aapt2`):
@@ -168,13 +145,13 @@ Installer, OsCompat); `libtermux.so` ELF32 ARM + API 17 note + NEON audit;
 valid `SYMLINKS.txt`, ARM ELF `bash`/`dash`/`libandroid-compat.so`/
 `libtermux-exec-ld-preload.so`, `bin/login` script, trusted APT source;
 **NEON audit of every embedded bootstrap ELF**:
-- ELFs with `.symtab` (all 135 in v0.4) are scanned per FUNC symbol in declared
+- ELFs with `.symtab` (all 135 in v0.4/v0.5) are scanned per FUNC symbol in declared
   ARM/Thumb mode, splitting out `$d` mapping-symbol data ranges, so literal
   pools and linker ARM veneers are not misdecoded as code;
 - stripped ELFs (`libtermux.so`) use `.ARM.exidx`-bounded CFG walks in both
   ARM and Thumb modes with Capstone `disasm_lite` + NEON-group verification.
 
-On v0.4 all checks pass (`135 ARM ELFs scanned, 0 NEON instructions`); on
+On v0.4/v0.5 all checks pass (`135 ARM ELFs scanned, 0 NEON instructions`); on
 v0.3 it fails `libtermux-no-neon` (6) and `bootstrap-elf-no-neon` (1064 hits
 across 14 ELFs).
 
@@ -183,9 +160,11 @@ across 14 ELFs).
 The script checks SDK 17/armv7, env and `LD_PRELOAD`, prefix writability/layout,
 `bash`/`login`/`apt`/`dpkg`/`pkg`/`curl`/`sh`/`tput`/`dpkg --audit`, bundled
 `nano`/`unzip`/`busybox`/`patch`, HTTPS to the APT repo, `apt update`,
-`pkg install -y ncurses-utils`, and runs `tput`/`infocmp`. It uses
-`/system/bin/sleep` and a shell timeout wrapper instead of the broken v0.4
-coreutils `sleep`/`timeout`. Reports go to `$HOME/termux-smoke-<timestamp>.txt`
+`pkg install -y ncurses-utils`, and runs `tput`/`infocmp`, plus coreutils
+`sleep 0.1` / `timeout 1 true` / `timeout 1 sleep 5` → 124 regression checks.
+It uses `/system/bin/sleep` + a shell timeout wrapper for its own command
+timeouts (with direct coreutils checks regardless). Reports go to
+`$HOME/termux-smoke-<timestamp>.txt`
 and an ASCII-only copy to **`/sdcard/Download/termux-smoke.txt`**.
 
 Option 1 — inside Termux on the tablet:

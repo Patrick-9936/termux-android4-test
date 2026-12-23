@@ -6,7 +6,7 @@ on:
       apk_url:
         description: APK URL to install and smoke-test (overridable for future builds)
         required: true
-        default: https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk
+        default: https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.5/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk
         type: string
       boot_timeout_seconds:
         description: Seconds to wait for the API 17 ARM emulator to finish booting (TCG is slow)
