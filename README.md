@@ -1,89 +1,103 @@
 # termux-android4-test
 
 Smoke-test harness for the Termux Android 4.2.2 (API 17) port
-(`Patrick-9936/termux-app-android4`). It contains three independent checks:
+(`Patrick-9936/termux-app-android4`). Three checks:
 
 1. **Emulator smoke test** (`.github/workflows/emulator-smoke.yml`) — boots a real
    API 17 `armeabi-v7a` emulator on a GitHub-hosted `ubuntu-latest` runner,
-   installs any APK URL you give it, launches Termux, and exercises the prefix.
+   installs any APK URL, launches Termux, and exercises the prefix.
 2. **Static APK smoke test** (`.github/workflows/static-apk-smoke.yml`) — fast,
    no emulator; audits APK metadata, embedded bootstrap, and disassembles
-   `libtermux.so` for illegal NEON instructions on non-NEON ARMv7 targets.
-3. **Device smoke test** (`scripts/device-smoke-test.sh`) — run inside Termux on
-   the real Samsung SM-T110 (or via `run-as`/adb); saves an ASCII report to
-   `/sdcard/Download/termux-smoke.txt`.
+   `libtermux.so` plus **all embedded bootstrap ELFs** for NEON instructions.
+3. **Device smoke test** (`scripts/device-smoke-test.sh`) — runs inside Termux on
+   the real Samsung SM-T110 (or via root helper on the emulator) and saves an
+   ASCII report to `/sdcard/Download/termux-smoke.txt`.
 
-## Current status (android4-v0.2 / android4-v0.3)
+## Current status — android4-v0.4 (2026-12-23)
 
-The API 17 emulator itself works well under software TCG: it boots in **~51 s**
-on `ubuntu-latest` with no KVM, `adb root` succeeds, the APK installs, and
-`run-as com.termux` works.
+- **Static audit: PASS.** `libtermux.so` and all 135 bootstrap ELFs contain
+  **0 NEON instructions** (`api17` note, ARM ELF, bootstrap metadata and
+  `SYMLINKS.txt` checks pass). `v0.3` fails the same audit (6 NEON in
+  `libtermux.so` + 1064 NEON across 14 bootstrap ELFs), so the scan catches
+  regressions.
+- **Emulator + bootstrap + apt/pkg: PASS using the diagnostic manual-staging
+  option** (`manual_bootstrap=true`, run
+  https://github.com/Patrick-9936/termux-android4-test/actions/runs/51448392589):
+  boot 51 s TCG, APK install, embedded second-stage script completed, Termux
+  prefix shell, `apt update`, `pkg install -y ncurses-utils`, `tput`/`infocmp`
+  and `nano`/`unzip`/`busybox`/`patch` all pass (`PASS=39 FAIL=0 WARN=1`).
+- **Default TermuxInstaller path: still fails at second-stage — app bug (below).**
+  `TermuxActivity` extracts the prefix, then `TermuxShellEnvironmentClient`
+  launches the second-stage script through `$PREFIX/bin/sh` without
+  `LD_LIBRARY_PATH`. API 17 bionic ignores `DT_RUNPATH` (supported only from
+  API 24), so `dash` cannot load `libandroid-support.so`; TermuxInstaller
+  treats the failed command as fatal, shows "Unable to install bootstrap" and
+  deletes `files/usr`. The same env gap affects the interactive login session
+  (no login/bash process is spawned; `terminal-session-process` WARN).
+- **v0.4 bootstrap coreutils bug:** `bin/sleep` and `bin/timeout` (symlinks to
+  `coreutils`) segfault with exit 139 on API 17, with or without
+  `LD_LIBRARY_PATH` / `libandroid-compat.so` / `libtermux-exec-ld-preload.so`.
+  `/system/bin/sleep` works, and `nano`/`unzip`/`patch`/`busybox`/`bash`/`apt`/
+  `dpkg`/`curl` work. The device smoke script works around this with a shell
+  timeout wrapper and `/system/bin/sleep`.
+- **Emulator clock / TLS:** the API 17 AVD has no working RTC and boots at
+  1970-01-01, so HTTPS fails with `certificate is not yet valid` until the
+  harness runs `scripts/set-time.armv7` (settimeofday from runner epoch).
+- **Emulator DNS under `run-as`:** API 17 `run-as` drops supplementary groups
+  (3003/inet), so AF_INET/DNS is blocked. The harness uses
+  `scripts/run-with-groups.armv7` (runs as root, sets app uid/gid/gids from
+  `dumpsys package`, then execs the wrapper) so the smoke test runs with the
+  real app credentials (`groups=1015,1028,3003,10047`).
 
-**The current blocker is in the APK, not the harness:** `libtermux.so` uses
-NEON instructions on the API 17 emulator, which has no usable NEON unit.
+### Fix needed in `termux-app-android4` (blocking default emulator path)
 
-- Guest `/proc/cpuinfo`: `swp half thumb fastmult vfp edsp vfpv3 tls vfpv4
-  idiva idivt vfpd32 evtstrm` — **no `neon`**.
-- Probe binaries in `scripts/`: `vfp-probe.armv7` prints `VFP_OK`, while both
-  `neon-probe.armv7` (ARM mode) and `neon-probe-thumb.armv7` (Thumb-2 mode) die
-  with `Illegal instruction` (SIGILL). Emulator CPU/kernel probes are run by
-  `.github/workflows/emulator-neon-probe.yml`; results are summarised below.
-- `lib/armeabi-v7a/libtermux.so` in both `android4-v0.2` and `android4-v0.3`
-  contains **6 NEON instructions** in the `fill_stat()` helper called by
-  `OsCompat.nativeStat` (`vld1.32`, `vmovl.u32`, `vld1.32`, `vst1.64`,
-  `vmovl.s32`, `vst1.64`, first at file offset `0x167c`).
-- Termux therefore aborts during bootstrap in a background thread with
-  `SIGILL (ILL_ILLOPC)` at `/data/app-lib/com.termux-1/libtermux.so+0x167c`,
-  before any prefix files are extracted. A sticky `TermuxService` process may
-  be restarted afterwards, which is why process-alive checks alone are
-  misleading; the harness now detects tombstones directly.
+`termux-shared/src/main/java/com/termux/shared/shell/TermuxShellUtils.java`,
+`buildEnvironment()`: add the API 17 runtime env before starting TermuxTask /
+TermuxSession processes:
 
-Why it happens: NDK r22b clang defaults `armv7a-linux-androideabi` to
-`+neon +d32`; at `-Os` it auto-vectorises the zero-initialised `jlong values[13]`
-array in `terminal-emulator/src/main/jni/compat.c` into NEON stores. The linked
-ELF attributes still say `VFPv3-D16` (no NEON tag), so the library looks
-non-NEON on paper while containing NEON code. This also breaks any real ARMv7
-device without NEON (e.g. Tegra 2), even though the SM-T110's CPU has NEON.
-
-**Fix in `termux-app-android4`:** force a non-NEON FPU for `libtermux.so`, e.g.
-in `terminal-emulator/build.gradle` add to the `externalNativeBuild.ndkBuild`
-`cFlags`:
-
-```groovy
-cFlags "...", "-mfpu=vfpv3-d16", "-fno-vectorize", "-fno-slp-vectorize"
+```java
+environment.add("LD_LIBRARY_PATH=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib");
+environment.add("LD_PRELOAD=" + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib/libandroid-compat.so:"
+    + TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/lib/libtermux-exec-ld-preload.so");
 ```
 
-Rebuild, then run `static-apk-smoke.yml` (or `python3 scripts/static-apk-smoke.py
-app.apk`) — it now fails on `libtermux-no-neon` and will pass once no NEON
-instructions remain. After that, dispatch the emulator workflow with the new
-APK URL.
+Probe evidence (`scripts/emulator-bootstrap-probe.sh`, artifacts
+`diag/prefix-shell-probes.txt`):
 
-Note: the API 17 image's legacy `kernel-qemu` (3.4.67) is rejected by the pinned
-emulator 34 QEMU2 backend ("minimum kernel version 3.10+"), and API 22/23 images
-only ship `kernel-qemu`; `-qemu -cpu max` and `-qemu -cpu cortex-a9/a8` do not
-produce a working NEON-enabled API 17 guest. See probe results below.
+- plain `$PREFIX/bin/sh`: `soinfo_link_image(linker.cpp:1635): could not load
+  library "libandroid-support.so" needed by ".../usr/bin/sh"; ... not found`
+- with `LD_LIBRARY_PATH=$PREFIX/lib`: `SH_LIBPATH_OK` (also `BASH_LIBPATH_OK`,
+  `dpkg --version` works)
+- with compat+termux-exec preload: `SH_COMPAT_OK`, `SH_BOTH_OK`, `apt`/`curl`
+  work identically with or without preloads.
 
-### Emulator NEON probe results (`emulator-neon-probe.yml`, run 51416158002)
+### Fix needed in bootstrap/coreutils (v0.4)
 
-| Variant | Boot | VFP | NEON ARM | NEON Thumb |
-|---|---|---|---|---|
-| default (`-cpu cortex-a15`, `kernel-ranchu`) | ok (44 s) | VFP_OK | SIGILL | SIGILL |
-| `-qemu -cpu max` | ok (45 s) | VFP_OK | SIGILL | SIGILL |
-| `-qemu -cpu cortex-a9` | fail (no adb, 153 s) | — | — | — |
-| `-qemu -cpu cortex-a8` | fail (no adb, 153 s) | — | — | — |
-| `-kernel kernel-qemu` (3.4.67) | fail immediately (backend requires ≥3.10) | — | — | — |
+`/data/data/com.termux/files/usr/bin/sleep 1` and
+`/data/data/com.termux/files/usr/bin/timeout 2 /system/bin/sh -c 'echo ok'`
+die with SIGSEGV (exit 139) on API 17 in every preload combination. Rebuild or
+patch `coreutils` (or restore working `sleep`/`timeout` applets); until then
+scripts must use `/system/bin/sleep` + a shell timeout or busybox.
 
-Full logs/artifacts: GitHub Actions artifact `api17-neon-probe-51416158002`.
+## Emulator NEON note
+
+The API 17 ARM emulator image still has **no NEON** (`/proc/cpuinfo` lacks
+`neon`; ARM and Thumb NEON probe binaries print `Illegal instruction`; VFP
+works; `-qemu -cpu max` does not help; legacy `kernel-qemu` 3.4.67 is rejected
+by emulator 34's backend which requires kernel >= 3.10). v0.4 avoids NEON in
+both `libtermux.so` and bootstrap, so this is no longer a blocker. Probe
+results: run https://github.com/Patrick-9936/termux-android4-test/actions/runs/51416158002.
 
 ## Run the emulator test
 
 ```sh
-# android4-v0.2 (workflow default)
+# default android4-v0.4 (real TermuxInstaller path)
 gh workflow run emulator-smoke.yml -R Patrick-9936/termux-android4-test
 
-# latest android4-v0.3
+# diagnostic: pre-stage embedded bootstrap via adb (bypasses the app second-stage env bug)
 gh workflow run emulator-smoke.yml -R Patrick-9936/termux-android4-test \
-  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.3/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk'
+  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk' \
+  -f manual_bootstrap=true
 
 gh run list -R Patrick-9936/termux-android4-test --workflow emulator-smoke.yml -L 3
 gh run watch <run-id> -R Patrick-9936/termux-android4-test --exit-status
@@ -93,90 +107,99 @@ Inputs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `apk_url` | v0.2 release asset | APK to download, install and test (debuggable, armv7) |
-| `boot_timeout_seconds` | `2700` | Max wait for `sys.boot_completed=1` (actual boot is ~51 s) |
-| `bootstrap_timeout_seconds` | `900` | Hard max wait for embedded bootstrap extraction |
+| `apk_url` | v0.4 release asset | APK to download, install and test (debuggable, armv7) |
+| `boot_timeout_seconds` | `2700` | Max wait for `sys.boot_completed=1` (actual ~40–60 s) |
+| `bootstrap_timeout_seconds` | `900` | Hard max wait for bootstrap extraction |
 | `bootstrap_stall_seconds` | `240` | Fail early if no prefix appears and process is dead/service-only |
-| `require_network_tests` | `true` | Fail unless `apt update` and `pkg install -y ncurses-utils` succeed in the guest |
-| `emulator_cores` | `2` | Cores passed to the emulator |
+| `require_network_tests` | `true` | Fail unless HTTPS/apt update/pkg install succeed in the guest |
+| `emulator_cores` | `2` | Cores passed to the emulator (`-cores`) |
+| `manual_bootstrap` | `false` | Diagnostic only: pre-stage embedded bootstrap via root adb helper, run second-stage manually with working env, then launch TermuxActivity and run the prefix smoke test |
 
 The workflow installs Android cmdline-tools, `platform-tools`,
-`platforms;android-17`, `system-images;android-17;default;armeabi-v7a` (rev 6),
-and **emulator 34.1.19** (build 11525734, SHA-256 pinned) because newer emulators
-removed 32-bit ARM guest support. It creates a cold-boot AVD (1024 MB RAM, 2 GB
-data, `swiftshader_indirect`, no audio/camera/SD), boots with `-no-accel`,
-enables `adb root`, captures `/proc/cpuinfo` and runs the VFP/NEON probes,
-installs the APK, launches `com.termux/.app.TermuxActivity`, polls with an
-explicit stdout marker (API 17 `adb shell` does **not** propagate remote exit
-codes), watches for tombstones and `$HOME/crash_log.md`, then runs
-`scripts/device-smoke-test.sh` inside the prefix via
-`scripts/emulator-prefix-wrapper.sh` and collects artifacts even on failure.
+`platforms;android-17`, `system-images;android-17;default;armeabi-v7a` (rev 6)
+and **emulator 34.1.19** (build 11525734, SHA-256 pinned; newer emulators
+removed 32-bit ARM guest support). It creates a cold-boot AVD (1024 MB RAM,
+2 GB data, `swiftshader_indirect`, no audio/camera/SD), boots headless with
+`-no-accel`, enables `adb root`, sets the guest clock from the runner epoch,
+captures `/proc/cpuinfo` and VFP/NEON probe results, installs the APK, launches
+`com.termux/.app.TermuxActivity`, waits for `bash`/`login` using explicit stdout
+markers (API 17 `adb shell` does not propagate remote exit codes), watches for
+tombstones and `$HOME/crash_log.md`, then runs `scripts/device-smoke-test.sh`
+inside the prefix via `scripts/emulator-prefix-wrapper.sh`. In `manual_bootstrap`
+mode it packages the embedded bootstrap zip on the host
+(`scripts/manual-bootstrap-package.py`), pushes `usr.tar.gz` + busybox, extracts
+as root, chowns to the app UID, runs the embedded second-stage script with
+`LD_LIBRARY_PATH` + compat preload, and launches TermuxActivity with the
+pre-staged prefix.
 
-Artifacts uploaded per run (`api17-emulator-smoke-<run_id>`): `summary.md`,
+Artifacts per run (`api17-emulator-smoke-<run_id>`): `summary.md`,
 `results.tsv`, `emulator.log`, `am-start.log`, `install-host.log`, `cpuinfo.txt`,
-`neon-probe-{arm,thumb}.txt`, `prefix-smoke.log`, `ps.txt`, `activity-top.txt`,
-`diag/` (tombstone, crash log, dropbox entries, ANR traces if any, `dmesg`,
-guest `logcat`), `screenshot.png`, and logcat captures.
+`neon-probe-{arm,thumb}.txt`, `set-time.log`, `run-with-groups-check.txt`,
+`prefix-smoke.log`, `bootstrap-files.txt`, `ps.txt`, `activity-top.txt`, `diag/`
+(guest `/proc/cpuinfo`, `dmesg`, tombstone/crash/dropbox/ANR captures,
+`prefix-present-ls.txt`, `prefix-shell-probes.txt`, `uiautomator` UI dumps,
+notifications), `screenshot.png`, and logcat captures (empty/error on this image
+because `/dev/log/main` is absent).
 
 ## Run the static APK audit
 
 ```sh
+gh workflow run static-apk-smoke.yml -R Patrick-9936/termux-android4-test
+# with a specific APK:
 gh workflow run static-apk-smoke.yml -R Patrick-9936/termux-android4-test \
-  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.3/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk'
+  -f apk_url='https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk'
 ```
 
-Locally (Python 3, `capstone`, and `aapt2` in PATH or `--aapt2`):
+Locally (Python 3, `capstone`, `aapt2` in PATH or `--aapt2`):
 
 ```sh
 python3 scripts/static-apk-smoke.py termux.apk --out artifacts/static
 ```
 
-It checks: SHA-256 and ZIP CRC; ABI layout (`armeabi-v7a` only); `classes*.dex`;
-via `aapt2` — package `com.termux`, `minSdkVersion=17`, targetSdk, debuggable,
-launchable `com.termux.app.TermuxActivity`, `native-code: armeabi-v7a`,
-`TermuxApplication`, `extractNativeLibs=true`; key classes in dex (MultiDex,
-Application, Activity, Installer, OsCompat); `libtermux.so` ELF32 ARM +
-`android_api=17` note + `.ARM.exidx`-bounded Capstone CFG walk for NEON
-instructions; `libtermux-bootstrap.so` ELF + embedded zip (1779 entries in v0.2,
-1880 in v0.3): required files, `bin/sh -> dash` symlink, valid `SYMLINKS.txt`
-lines, ARM ELF `bash`/`dash`/`libandroid-compat.so`/`libtermux-exec-ld-preload.so`,
-`bin/login` script, and the trusted APT source URL. On v0.2/v0.3 the only
-failing check is `libtermux-no-neon` (expected until the APK is rebuilt without
-NEON).
+Checks: SHA-256/ZIP CRC; ABI layout (`armeabi-v7a` only); `classes*.dex`; via
+`aapt2` — package `com.termux`, `minSdkVersion=17`, targetSdk, debuggable,
+`com.termux.app.TermuxActivity`, `native-code: armeabi-v7a`, `TermuxApplication`,
+`extractNativeLibs=true`; dex classes (MultiDex, Application, Activity,
+Installer, OsCompat); `libtermux.so` ELF32 ARM + API 17 note + NEON audit;
+`libtermux-bootstrap.so` ELF + embedded zip: required files, `bin/sh -> dash`,
+valid `SYMLINKS.txt`, ARM ELF `bash`/`dash`/`libandroid-compat.so`/
+`libtermux-exec-ld-preload.so`, `bin/login` script, trusted APT source;
+**NEON audit of every embedded bootstrap ELF**:
+- ELFs with `.symtab` (all 135 in v0.4) are scanned per FUNC symbol in declared
+  ARM/Thumb mode, splitting out `$d` mapping-symbol data ranges, so literal
+  pools and linker ARM veneers are not misdecoded as code;
+- stripped ELFs (`libtermux.so`) use `.ARM.exidx`-bounded CFG walks in both
+  ARM and Thumb modes with Capstone `disasm_lite` + NEON-group verification.
+
+On v0.4 all checks pass (`135 ARM ELFs scanned, 0 NEON instructions`); on
+v0.3 it fails `libtermux-no-neon` (6) and `bootstrap-elf-no-neon` (1064 hits
+across 14 ELFs).
 
 ## Run the device smoke test on the SM-T110
 
-The script runs inside Termux, checks SDK 17 / armv7, env and `LD_PRELOAD`
-(`libandroid-compat.so`, `libtermux-exec-ld-preload.so`), prefix writability,
-layout, executability and versions of `bash`, `login`, `apt`, `dpkg`, `pkg`,
-`curl`, `sh`, `tput`, `dpkg --audit`, HTTPS access to the APT repo, `apt update`,
-`pkg install -y ncurses-utils`, and runs `tput`/`infocmp`. It writes a timestamped
-report to `$HOME/termux-smoke-YYYYMMDD-HHMMSS.txt` and an ASCII-only copy (bytes
-`0x09,0x0a,0x0d,0x20-0x7e` only) to **`/sdcard/Download/termux-smoke.txt`**
-(override with `--export-dir DIR`, or disable with `--no-export`).
+The script checks SDK 17/armv7, env and `LD_PRELOAD`, prefix writability/layout,
+`bash`/`login`/`apt`/`dpkg`/`pkg`/`curl`/`sh`/`tput`/`dpkg --audit`, bundled
+`nano`/`unzip`/`busybox`/`patch`, HTTPS to the APT repo, `apt update`,
+`pkg install -y ncurses-utils`, and runs `tput`/`infocmp`. It uses
+`/system/bin/sleep` and a shell timeout wrapper instead of the broken v0.4
+coreutils `sleep`/`timeout`. Reports go to `$HOME/termux-smoke-<timestamp>.txt`
+and an ASCII-only copy to **`/sdcard/Download/termux-smoke.txt`**.
 
-Option 1 — inside a normal Termux terminal on the tablet (copy the script over or
-`curl` it from the repo):
+Option 1 — inside Termux on the tablet:
 
 ```sh
 bash ~/device-smoke-test.sh
-# offline / no network:
-bash ~/device-smoke-test.sh --optional-network
-# installed package check only, skip network:
-bash ~/device-smoke-test.sh --skip-network
+# offline:  bash ~/device-smoke-test.sh --optional-network
+# no net:   bash ~/device-smoke-test.sh --skip-network
 ```
 
-Option 2 — from a host with adb (if the tablet is rooted or the build debuggable):
+Option 2 — from a host with adb (needs root/helper for supplementary inet
+group, or run as the app's own shell):
 
 ```sh
-adb push scripts/device-smoke-test.sh /data/local/tmp/device-smoke-test.sh
-adb shell "run-as com.termux sh -c 'export PREFIX=/data/data/com.termux/files/usr HOME=/data/data/com.termux/files/home PATH=\$PREFIX/bin:\$PATH LD_LIBRARY_PATH=\$PREFIX/lib LD_PRELOAD=\$PREFIX/lib/libandroid-compat.so:\$PREFIX/lib/libtermux-exec-ld-preload.so TMPDIR=\$PREFIX/tmp; exec \$PREFIX/bin/bash /data/local/tmp/device-smoke-test.sh'"
-```
-
-Then pull the report:
-
-```sh
-adb pull /sdcard/Download/termux-smoke.txt
+adb push scripts/device-smoke-test.sh /data/local/tmp/termux-device-smoke.sh
+adb push scripts/emulator-prefix-wrapper.sh /data/local/tmp/termux-prefix-wrapper.sh
+adb shell "run-as com.termux sh /data/local/tmp/termux-prefix-wrapper.sh"
 ```
 
 Flags: `--package NAME` (default `ncurses-utils`), `--require-network` (default),
@@ -187,30 +210,33 @@ Flags: `--package NAME` (default `ncurses-utils`), `--require-network` (default)
 
 | File | Purpose |
 |---|---|
-| `.github/workflows/emulator-smoke.yml` | Manual API 17 emulator workflow taking `apk_url`, timeouts, stall limit, network/cores inputs |
+| `.github/workflows/emulator-smoke.yml` | Manual API 17 emulator workflow (`apk_url`, timeouts, network/cores, `manual_bootstrap`) |
 | `.github/workflows/static-apk-smoke.yml` | Manual static APK workflow (aapt2 + Python + Capstone, no emulator) |
-| `.github/workflows/emulator-neon-probe.yml` | Manual diagnostic: probes emulator CPU/kernel variants for VFP/NEON support |
-| `scripts/setup-sdk.sh` | Installs SDK cmdline-tools, API 17 platform/image, pinned emulator 34.1.19 |
-| `scripts/install-host-deps.sh` | Installs host libraries for the emulator; reports `/dev/kvm` |
-| `scripts/run-emulator-smoke.sh` | AVD setup, emulator launch, root, probes, install, bootstrap poll, tombstone/crash capture, prefix smoke, artifacts |
-| `scripts/emulator-prefix-wrapper.sh` | POSIX-sh (API 17 mksh compatible) wrapper that exports login-like env and execs prefix bash |
-| `scripts/device-smoke-test.sh` | Device-side smoke test; saves report + ASCII `/sdcard/Download/termux-smoke.txt` |
-| `scripts/static-apk-smoke.py` | Static APK/bootstrap/NEON audit |
-| `scripts/probe-emulator-variants.sh` | CPU/kernel variant probe driver |
-| `scripts/vfp-probe.armv7`, `scripts/neon-probe*.armv7` | Tiny static ARM/Thumb probe executables (VFP/NEON) |
+| `.github/workflows/emulator-neon-probe.yml` | Diagnostic CPU/kernel VFP/NEON probe matrix |
+| `scripts/setup-sdk.sh` | SDK cmdline-tools, API 17 platform/image, pinned emulator 34.1.19 |
+| `scripts/install-host-deps.sh` | Host emulator libraries; `/dev/kvm` report |
+| `scripts/run-emulator-smoke.sh` | AVD, boot, root, clock, probes, install, bootstrap poll/crash capture, manual staging, prefix smoke, artifacts |
+| `scripts/emulator-prefix-wrapper.sh` | POSIX-sh wrapper setting Termux env then exec'ing prefix bash |
+| `scripts/device-smoke-test.sh` | Device/emulator prefix smoke test + ASCII report export |
+| `scripts/static-apk-smoke.py` | Static APK/bootstrap/all-ELF NEON audit |
+| `scripts/emulator-bootstrap-probe.sh` | On-device probe for LD_LIBRARY_PATH/preloads/sleep/timeout/apt/curl/login |
+| `scripts/manual-bootstrap-package.py` | Host packager for embedded bootstrap -> `usr.tar.gz` + busybox helpers |
+| `scripts/run-with-groups.c/.armv7` | Static ARM helper: set supplementary groups (inet) + app uid/gid + exec |
+| `scripts/set-time.c/.armv7` | Static ARM helper: settimeofday from runner epoch |
+| `scripts/probe-emulator-variants.sh` | Emulator CPU/kernel variant probe driver |
+| `scripts/vfp-probe.armv7`, `scripts/neon-probe*.armv7` | Tiny static VFP/NEON probe executables |
 
 ## Notes and limits
 
-- Software TCG boot is ~51 s on `ubuntu-latest`; the job timeout is 300 min.
-- The API 17 ARM image has **no `/dev/log/main`**, so `adb logcat` fails with
-  `Unable to open log device '/dev/log/main'`. Crash evidence is collected from
-  `/data/tombstones` (after `adb root`), `/data/system/dropbox`, and Termux's
-  `$HOME/crash_log.md`; the harness saves these under `artifacts/diag/`.
-- API 17 `adb shell` returns exit code 0 regardless of the remote command's
-  status; the harness checks explicit stdout markers instead.
-- `/sdcard/Download` is not writable on the emulator when no SD card/emulated
-  storage is mounted; the device script then reports a WARN and still keeps the
-  `$HOME` report.
-- Release builds without `debuggable` cannot use `run-as`; the emulator workflow
-  is intended for the debug APK assets.
-- Artifacts are kept for 14 days on GitHub.
+- Software TCG boot is ~40–60 s; job timeout 300 min.
+- API 17 image has no `/dev/log/main`, so `adb logcat` fails; crash evidence
+  comes from `/data/tombstones` (after `adb root`), dropbox, Termux
+  `$HOME/crash_log.md`; all saved under `artifacts/diag/`.
+- API 17 `adb shell` returns exit code 0 regardless of remote status; all checks
+  use explicit stdout markers.
+- API 17 emulator lacks an RTC and NEON; harness sets clock and avoids NEON
+  binaries.
+- `/sdcard/Download` is not writable on the emulator without emulated storage;
+  the device script emits WARN and keeps the `$HOME` report.
+- Debug release APK assets are required for `run-as`.
+- Artifacts kept 14 days on GitHub.

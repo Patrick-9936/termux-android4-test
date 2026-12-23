@@ -717,6 +717,7 @@ BS_START="$(date +%s)"
 BS_NEXT_REPORT=0
 BS_OK=0
 DEAD_POLLS=0
+SAW_USR=0
 while :; do
   NOW="$(date +%s)"
   BS_ELAPSED=$(( NOW - BS_START ))
@@ -736,6 +737,22 @@ while :; do
       break
       ;;
   esac
+
+  # The extraction window can be shorter than one poll: watch for usr/ or
+  # usr-staging/ appearing and then disappearing, which is TermuxInstaller's
+  # failure path (show dialog + delete prefix) when second-stage fails.
+  FILE_DIRS="$(timeout 20 "$ADB" -s "$SERIAL" shell "ls /data/data/com.termux/files 2>/dev/null" 2>/dev/null | tr -d '\r' || true)"
+  case "$FILE_DIRS" in
+    *usr*) SAW_USR=1 ;;
+  esac
+  if [ "$SAW_USR" = "1" ] && ! printf '%s\n' "$FILE_DIRS" | grep -q -E '^usr$|^usr-staging$'; then
+    echo "prefix/usr-staging disappeared after extraction at +${BS_ELAPSED}s (TermuxInstaller second-stage failure delete)"
+    capture_bootstrap_error_ui "bootstrap-vanished"
+    capture_guest_diagnostics "bootstrap-vanished"
+    UI_TEXT="$(grep -a -o 'text="[^"]*"' "$ART/diag/ui-dump-bootstrap-vanished.xml" 2>/dev/null | sed -E 's/^text="//; s/"$//; s/&#10;/ | /g; s/&quot;/"/g; s/&amp;/\&/g' | grep -a -i -E 'bootstrap|error|exit|link|symbol|not found|command|cannot|stage' | head -n 4 | tr '\n' '|' | cut -c1-300 || true)"
+    fail "bootstrap-extraction" "prefix vanished after extraction: TermuxInstaller second-stage failed and deleted usr/ (ui: ${UI_TEXT:-see artifacts/diag/ui-dump})"
+    exit 1
+  fi
 
   # Native crash tombstone means the app process died (COM.termux may be
   # restarted as a sticky service, so process-alive alone is misleading).
