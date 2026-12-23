@@ -57,6 +57,13 @@ echo "DPKG_BOTH:"
 LD_LIBRARY_PATH="$L" LD_PRELOAD="$C:$T" "$P/bin/dpkg" --version 2>&1
 run system_sleep t_system_sleep
 run sleep_plain t_sleep_plain
+echo "=== tombstones_after_sleep_plain ==="
+ls -la /data/tombstones 2>&1
+for f in /data/tombstones/tombstone_*; do
+  [ -f "$f" ] || continue
+  echo "--- $f"
+  sed -n '1,50p' "$f" 2>&1
+done
 run sleep_compat t_sleep_compat
 run sleep_texec t_sleep_texec
 run sleep_both t_sleep_both
