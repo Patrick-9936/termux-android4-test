@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Push and run device-smoke-test.sh inside the Termux prefix as the app UID.
-set -euo pipefail
+# Invoked as `run-as com.termux sh ...` on API 17, where /system/bin/sh is an
+# old mksh that does not support `set -o pipefail`; keep this script POSIX-sh
+# compatible. The heavy lifting happens in the prefix bash it execs below.
+set -eu
 export PREFIX=/data/data/com.termux/files/usr
 export HOME=/data/data/com.termux/files/home
 export PATH="$PREFIX/bin:$PATH"

@@ -103,9 +103,101 @@ emulator_alive() {
   return 1
 }
 
+# Run a guest shell command and return sanitized stdout. Note: adb shell on
+# API 17 does not propagate the remote exit code, so callers must test output.
+guest_sh() {
+  local cmd="$1" t="${2:-30}"
+  timeout "$t" "$ADB" -s "$SERIAL" shell "$cmd" 2>&1 | tr -d '\000\r' || true
+}
+
+# Android 4.2 `adb logcat` opens /dev/log/main through adbd, which is missing
+# on this image; also capture tombstones, dropbox entries, ANR traces and
+# Termux's own crash_log.md so real crashes are still diagnosable.
+capture_guest_diagnostics() {
+  local tag="${1:-diag}"
+  local d="$ART/diag"
+  mkdir -p "$d"
+  local f="$d/diag-$tag.txt"
+  {
+    echo "=== diag tag=$tag time=$(date -u +%Y-%m-%dT%H:%M:%SZ) stage=${CURRENT_STAGE:-?} ==="
+    echo "\$ id"; guest_sh "id" 15
+    echo "\$ uname -a"; guest_sh "uname -a 2>&1" 15
+    echo "\$ ls -la /dev/log"; guest_sh "ls -la /dev/log 2>&1" 15
+    echo "\$ dmesg | grep -i -E 'logger|logcat'"; guest_sh "dmesg 2>&1 | grep -i -E 'logger|logcat|log device' | tail -n 10" 20
+    echo "\$ ps (termux/zygote)"; guest_sh "ps" 20 | grep -E 'USER|termux|zygote' | head -n 25
+    echo "\$ ls -la /data/data/com.termux"; guest_sh "ls -la /data/data/com.termux 2>&1" 15 | head -n 30
+    echo "\$ ls -la /data/data/com.termux/files"; guest_sh "ls -la /data/data/com.termux/files 2>&1" 15 | head -n 30
+    echo "\$ ls -la /data/data/com.termux/lib"; guest_sh "ls -la /data/data/com.termux/lib 2>&1" 15 | head -n 20
+    echo "\$ run-as com.termux ls -la files"; guest_sh "run-as com.termux ls -la /data/data/com.termux/files 2>&1" 20 | head -n 30
+    echo "\$ run-as com.termux ls -la files/usr"; guest_sh "run-as com.termux ls -la /data/data/com.termux/files/usr 2>&1" 20 | head -n 30
+    echo "\$ run-as com.termux ls -la files/home"; guest_sh "run-as com.termux ls -la /data/data/com.termux/files/home 2>&1" 20 | head -n 30
+    echo "\$ ls /data/tombstones"; guest_sh "ls -la /data/tombstones 2>&1" 15 | head -n 25
+    echo "\$ ls /data/anr"; guest_sh "ls -la /data/anr 2>&1" 15 | head -n 20
+    echo "\$ ls /data/system/dropbox"; guest_sh "ls -la /data/system/dropbox 2>&1" 15 | head -n 30
+    echo "\$ dumpsys window windows (filtered)"; guest_sh "dumpsys window windows 2>&1" 30 | grep -i -E 'termux|crash|anr|dialog|mCurrentFocus|mFocusedApp' | head -n 25
+    echo "\$ dumpsys activity top (filtered)"; guest_sh "dumpsys activity top 2>&1" 30 | grep -i -E 'ACTIVITY|termux|crash|anr' | head -n 20
+  } > "$f" 2>&1 || true
+
+  # Termux writes uncaught exceptions to $HOME/crash_log.md via CrashHandler.
+  timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'cat /data/data/com.termux/files/home/crash_log.md 2>/dev/null; cat /data/data/com.termux/files/home/crash_log_backup.md 2>/dev/null'" 2>/dev/null | tr -d '\000\r' | head -c 120000 > "$d/crash-log.md" || true
+  local name i=0
+  for name in $(guest_sh "ls /data/tombstones 2>/dev/null" 15 | grep -a -E '^tombstone_[0-9]+$' | head -n 6 || true); do
+    timeout 25 "$ADB" -s "$SERIAL" shell "cat /data/tombstones/$name 2>/dev/null" 2>/dev/null | tr -d '\000' | head -c 200000 > "$d/$name" || true
+  done
+  for name in $(guest_sh "ls /data/system/dropbox 2>/dev/null" 15 | grep -a -E 'crash|anr|app' | head -n 8 || true); do
+    i=$((i + 1))
+    [ "$i" -le 4 ] || break
+    timeout 25 "$ADB" -s "$SERIAL" shell "cat /data/system/dropbox/$name 2>/dev/null" 2>/dev/null | tr -d '\000' | head -c 200000 > "$d/dropbox-$name" || true
+  done
+  timeout 25 "$ADB" -s "$SERIAL" shell "cat /data/anr/traces.txt 2>/dev/null" 2>/dev/null | tr -d '\000' | head -c 250000 > "$d/anr-traces.txt" || true
+  timeout 25 "$ADB" -s "$SERIAL" shell "logcat -d -v threadtime 2>&1" 2>/dev/null | tr -d '\000' | head -c 300000 > "$d/logcat-shell.txt" || true
+  timeout 25 "$ADB" -s "$SERIAL" shell "dmesg 2>&1" 2>/dev/null | tr -d '\000' | head -c 200000 > "$d/dmesg.txt" || true
+
+  echo "[diag:$tag] /dev/log: $(guest_sh 'ls /dev/log 2>&1' 10 | tr '\n' ' ' | cut -c1-160)"
+  echo "[diag:$tag] crash_log: $([ -s "$d/crash-log.md" ] && echo present || echo none); tombstones_saved: $(ls "$d" 2>/dev/null | grep -c '^tombstone_' || true); dropbox_saved: $(ls "$d" 2>/dev/null | grep -c '^dropbox-' || true); anr_bytes: $(stat -c %s "$d/anr-traces.txt" 2>/dev/null || echo 0)"
+  if [ -s "$d/crash-log.md" ]; then
+    echo "[diag:$tag] crash_log highlights:"
+    grep -a -E 'Exception|Error|Caused by|at com\.termux|FATAL|UnsatisfiedLink|lib' "$d/crash-log.md" | head -n 14 | cut -c1-220 || true
+  fi
+  if [ -s "$d/anr-traces.txt" ]; then
+    echo "[diag:$tag] anr/traces highlights:"
+    grep -a -i -E 'cmd line: com\.termux|"main".*termux|termux' "$d/anr-traces.txt" | head -n 8 | cut -c1-220 || true
+  fi
+  if [ -s "$d/tombstone_00" ]; then
+    echo "[diag:$tag] tombstone_00 highlights:"
+    grep -a -E 'Cmdline|signal|Abort message|backtrace|#0[0-9] pc|libtermux|libandroid|libc\.so' "$d/tombstone_00" | head -n 14 | cut -c1-220 || true
+  fi
+  if [ -s "$d/logcat-shell.txt" ]; then
+    echo "[diag:$tag] shell logcat first line: $(head -n 1 "$d/logcat-shell.txt" | cut -c1-180)"
+  fi
+}
+
+enable_adb_root() {
+  local out
+  out="$(timeout 25 "$ADB" -s "$SERIAL" root 2>&1 | tr -d '\r' || true)"
+  printf '%s\n' "$out" > "$ART/adb-root.txt"
+  case "$out" in
+    *"restarting adbd"*)
+      sleep 2
+      timeout 60 "$ADB" -s "$SERIAL" wait-for-device >/dev/null 2>&1 || true
+      ;;
+  esac
+  timeout 20 "$ADB" -s "$SERIAL" shell id > "$ART/adb-root-id.txt" 2>&1 || true
+  echo "adb shell id after root attempt: $(tr -d '\r\n' < "$ART/adb-root-id.txt" 2>/dev/null | cut -c1-100)"
+  local i state
+  for i in $(seq 1 30); do
+    state="$(timeout 10 "$ADB" -s "$SERIAL" shell "getprop sys.boot_completed" 2>/dev/null | tr -d '\r\n ' || true)"
+    [ "$state" = "1" ] && break
+    sleep 2
+  done
+  ADB_ONLINE=1
+}
+
 collect_artifacts() {
   local adb="$ADB" s="$SERIAL" art="$ART"
   [ "$ADB_ONLINE" = "1" ] || return 0
+  capture_guest_diagnostics "final"
+  timeout 60 "$adb" -s "$s" shell logcat -d -v threadtime > "$art/logcat-shell.txt" 2>&1 || true
   timeout 90 "$adb" -s "$s" logcat -d -v threadtime > "$art/logcat-full.txt" 2>&1 || true
   timeout 40 "$adb" -s "$s" logcat -d -v threadtime -b crash > "$art/logcat-crash.txt" 2>&1 || true
   timeout 40 "$adb" -s "$s" logcat -d -v threadtime -s Termux TermuxInstaller AndroidRuntime DEBUG libc linker > "$art/logcat-termux.txt" 2>&1 || true
@@ -345,6 +437,11 @@ BOOTED=1
 # Give ActivityManager/package manager a moment to settle after boot_completed.
 sleep 10
 pass "emulator-boot" "sys.boot_completed=1 after ${BOOT_SECONDS}s; emulator=PID ${EMU_PID}; KVM not used"
+# API 17 eng image: try adb root so tombstones/dropbox/ANR traces are readable
+# even though adb logcat cannot open /dev/log/main on this image.
+enable_adb_root
+cap_before="$(timeout 20 "$ADB" -s "$SERIAL" shell "ls /dev/log 2>&1; getprop ro.build.type" 2>&1 | tr -d '\r' | tr '\n' ' ' | cut -c1-160 || true)"
+info "guest-log-device" "/dev/log listing + build type: ${cap_before:-<empty>}"
 
 # ---------------------------------------------------------------------------
 CURRENT_STAGE="device-preflight"
@@ -472,17 +569,22 @@ fi
 # ---------------------------------------------------------------------------
 CURRENT_STAGE="activity-launch"
 echo "== Launching com.termux/.app.TermuxActivity =="
-timeout 30 "$ADB" -s "$SERIAL" logcat -c >/dev/null 2>&1 || true
-timeout 240 "$ADB" -s "$SERIAL" shell am start -W -n com.termux/.app.TermuxActivity > "$ART/am-start.log" 2>&1
+timeout 20 "$ADB" -s "$SERIAL" shell "logcat -c" >/dev/null 2>&1 || true
+timeout 60 "$ADB" -s "$SERIAL" shell "am start -W -n com.termux/.app.TermuxActivity" > "$ART/am-start.log" 2>&1 || true
 AM_RC=$?
 cat "$ART/am-start.log"
 if grep -qE '^(Error:|Exception|.*Permission Denial)' "$ART/am-start.log"; then
-  fail "activity-launch" "am start reported an error (exit $AM_RC); see am-start.log"
+  fail "activity-launch" "am start reported an error; see am-start.log"
+  capture_guest_diagnostics "am-start-error"
   exit 1
-elif grep -qE 'Status: ok|Activity: com\.termux/\.app\.TermuxActivity' "$ART/am-start.log"; then
-  pass "activity-launch" "com.termux/.app.TermuxActivity started (am exit $AM_RC)"
+elif grep -q 'Status: ok' "$ART/am-start.log"; then
+  pass "activity-launch" "com.termux/.app.TermuxActivity started (Status: ok)"
+elif grep -q 'Activity: com\.termux/\.app\.TermuxActivity' "$ART/am-start.log"; then
+  warn "activity-launch" "am start -W reported timeout (cold start slow); polling bootstrap and process health"
 else
-  warn "activity-launch" "am start output did not contain expected Status: ok (exit $AM_RC); polling bootstrap anyway"
+  fail "activity-launch" "am start output did not mention com.termux/.app.TermuxActivity"
+  capture_guest_diagnostics "am-start-unknown"
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -491,6 +593,7 @@ echo "== Waiting for embedded bootstrap extraction (timeout ${BOOTSTRAP_TIMEOUT}
 BS_START="$(date +%s)"
 BS_NEXT_REPORT=0
 BS_OK=0
+DEAD_POLLS=0
 while :; do
   NOW="$(date +%s)"
   BS_ELAPSED=$(( NOW - BS_START ))
@@ -498,29 +601,56 @@ while :; do
     fail "bootstrap-extraction" "emulator exited during bootstrap wait after ${BS_ELAPSED}s"
     exit 1
   fi
-  if timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux ls $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login" >/dev/null 2>&1; then
-    BS_OK=1
-    BOOTSTRAP_SECONDS="$BS_ELAPSED"
-    echo "bootstrap files present after ${BS_ELAPSED}s"
-    break
+  # Do NOT use adb shell exit codes on API 17 (remote status is not
+  # propagated); require an explicit marker in stdout.
+  BOOT_CHECK="$(timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -f $PREFIX_DIR/bin/bash && test -f $PREFIX_DIR/bin/login && echo BOOTSTRAP_PRESENT'" 2>&1 | tr -d '\r' || true)"
+  case "$BOOT_CHECK" in
+    *BOOTSTRAP_PRESENT*)
+      BS_OK=1
+      BOOTSTRAP_SECONDS="$BS_ELAPSED"
+      echo "bootstrap files present after ${BS_ELAPSED}s"
+      break
+      ;;
+  esac
+
+  # TermuxCrashUtils writes $HOME/crash_log.md on uncaught exceptions.
+  CRASH_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -f /data/data/com.termux/files/home/crash_log.md && echo CRASHLOG_PRESENT'" 2>&1 | tr -d '\r' || true)"
+  case "$CRASH_CHECK" in
+    *CRASHLOG_PRESENT*)
+      echo "Termux wrote crash_log.md during bootstrap; capturing diagnostics"
+      capture_guest_diagnostics "crashlog-${BS_ELAPSED}s"
+      CRASH_HEAD="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux cat /data/data/com.termux/files/home/crash_log.md" 2>/dev/null | tr -d '\000\r' | grep -a -E 'Exception|Error|Caused by|at com\.termux' | head -n 4 | tr '\n' '|' | cut -c1-300 || true)"
+      fail "bootstrap-extraction" "com.termux crashed during bootstrap: ${CRASH_HEAD:-see artifacts/diag/crash-log.md}"
+      exit 1
+      ;;
+  esac
+
+  PROC_NOW="$(timeout 20 "$ADB" -s "$SERIAL" shell "ps" 2>/dev/null | tr -d '\r' | grep -c 'com\.termux' || true)"
+  if [ "${PROC_NOW:-0}" -eq 0 ]; then
+    DEAD_POLLS=$((DEAD_POLLS + 1))
+  else
+    DEAD_POLLS=0
   fi
-  if termux_crashed; then
-    fail "bootstrap-extraction" "com.termux crashed during bootstrap extraction (see logcat-crash.txt)"
-    exit 1
-  fi
+
   if [ "$BS_ELAPSED" -ge "$BS_NEXT_REPORT" ]; then
-    FILES_NOW="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls /data/data/com.termux/files 2>&1" | tr -d '\r' | tr '\n' ' ' | cut -c1-200 || true)"
-    TERMUX_LOG_NOW="$(timeout 30 "$ADB" -s "$SERIAL" logcat -d -v brief -s Termux TermuxInstaller AndroidRuntime DEBUG 2>/dev/null | tr -d '\r' | tail -n 3 | tr '\n' '|' | cut -c1-600 || true)"
-    echo "[bootstrap +${BS_ELAPSED}s] files=[${FILES_NOW}] recent=[${TERMUX_LOG_NOW}]"
-    BS_NEXT_REPORT=$(( BS_ELAPSED + 30 ))
+    FILES_NOW="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -la /data/data/com.termux/files 2>&1" | tr -d '\r' | tr '\n' ' ' | cut -c1-240 || true)"
+    echo "[bootstrap +${BS_ELAPSED}s] proc_com_termux=${PROC_NOW:-0} files=[${FILES_NOW}]"
+    BS_NEXT_REPORT=$(( BS_ELAPSED + 15 ))
+  fi
+
+  if [ "$DEAD_POLLS" -ge 2 ]; then
+    echo "com.termux process is not running and bootstrap did not extract after ${BS_ELAPSED}s; capturing diagnostics"
+    capture_guest_diagnostics "dead-${BS_ELAPSED}s"
+    PROCS_DUMP="$(timeout 20 "$ADB" -s "$SERIAL" shell "ps" 2>/dev/null | tr -d '\r' | grep -E 'com\.termux|zygote' | head -n 5 | tr '\n' '|' | cut -c1-200 || true)"
+    fail "bootstrap-extraction" "com.termux process died before extracting bootstrap (ps: ${PROCS_DUMP:-none}; see artifacts/diag/)"
+    exit 1
   fi
   if [ "$BS_ELAPSED" -ge "$BOOTSTRAP_TIMEOUT" ]; then
     fail "bootstrap-extraction" "timed out after ${BS_ELAPSED}s waiting for $PREFIX_DIR/bin/bash and login"
-    timeout 30 "$ADB" -s "$SERIAL" logcat -d -v threadtime -s Termux TermuxInstaller AndroidRuntime DEBUG > "$ART/logcat-bootstrap-timeout.txt" 2>&1 || true
-    tail -n 80 "$ART/logcat-bootstrap-timeout.txt" 2>/dev/null || true
+    capture_guest_diagnostics "timeout"
     exit 1
   fi
-  sleep 10
+  sleep 8
 done
 if [ "$BS_OK" != "1" ]; then
   fail "bootstrap-extraction" "bootstrap files not found"
@@ -530,16 +660,27 @@ fi
 sleep 8
 timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -l $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/apt $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/lib/libtermux-exec-ld-preload.so $PREFIX_DIR/etc/apt/sources.list" > "$ART/bootstrap-files.txt" 2>&1 || true
 cat "$ART/bootstrap-files.txt" 2>/dev/null || true
-pass "bootstrap-extraction" "bash and login exist after ${BOOTSTRAP_SECONDS}s; embedded bootstrap extracted by TermuxActivity"
+BOOT_FILES_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -x $PREFIX_DIR/bin/bash && test -x $PREFIX_DIR/bin/login && test -f $PREFIX_DIR/lib/libandroid-compat.so && echo BOOT_FILES_OK'" 2>&1 | tr -d '\r' || true)"
+case "$BOOT_FILES_CHECK" in
+  *BOOT_FILES_OK*)
+    pass "bootstrap-extraction" "bash/login/libandroid-compat present after ${BOOTSTRAP_SECONDS}s; embedded bootstrap extracted by TermuxActivity"
+    ;;
+  *)
+    fail "bootstrap-extraction" "bootstrap marker appeared earlier but bash/login/libandroid-compat are missing now"
+    capture_guest_diagnostics "bootstrap-vanished"
+    exit 1
+    ;;
+esac
 
-if timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls $PREFIX_DIR/etc/termux/bootstrap/termux-bootstrap-second-stage.sh" >/dev/null 2>&1; then
-  info "bootstrap-second-stage" "script present in prefix (should have run during extraction)"
-else
-  info "bootstrap-second-stage" "no second-stage script in extracted prefix (optional; bootstrap zip contains none)"
-fi
+SECOND_STAGE_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -f $PREFIX_DIR/etc/termux/bootstrap/termux-bootstrap-second-stage.sh && echo SECOND_STAGE_PRESENT'" 2>&1 | tr -d '\r' || true)"
+case "$SECOND_STAGE_CHECK" in
+  *SECOND_STAGE_PRESENT*) info "bootstrap-second-stage" "script present in prefix (should have run during extraction)" ;;
+  *) info "bootstrap-second-stage" "no second-stage script in extracted prefix (optional; bootstrap zip contains none)" ;;
+esac
 
 if termux_crashed; then
   fail "no-crash-after-bootstrap" "com.termux appears in crash logcat buffer"
+  capture_guest_diagnostics "crash-buffer"
   exit 1
 else
   pass "no-crash-after-bootstrap" "no com.termux entry in crash logcat buffer"
