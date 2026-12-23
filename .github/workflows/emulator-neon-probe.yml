@@ -37,11 +37,11 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/sys22.zip" \
             "https://dl.google.com/android/repository/sys-img/android/armeabi-v7a-22_r02.zip"
           mkdir -p "$RUNNER_TEMP/api22"
-          unzip -l "$RUNNER_TEMP/sys22.zip" | grep -a -E 'kernel|ramdisk' || true
-          unzip -j -o -q "$RUNNER_TEMP/sys22.zip" '*/kernel-ranchu' -d "$RUNNER_TEMP/api22"
+          unzip -j -o -q "$RUNNER_TEMP/sys22.zip" '*/kernel-qemu' -d "$RUNNER_TEMP/api22"
           rm -f "$RUNNER_TEMP/sys22.zip"
           ls -la "$RUNNER_TEMP/api22"
-          echo "API22_KERNEL=$RUNNER_TEMP/api22/kernel-ranchu" >> "$GITHUB_ENV"
+          test -f "$RUNNER_TEMP/api22/kernel-qemu"
+          echo "API22_KERNEL=$RUNNER_TEMP/api22/kernel-qemu" >> "$GITHUB_ENV"
 
       - name: Run CPU/kernel variants probe
         run: bash scripts/probe-emulator-variants.sh

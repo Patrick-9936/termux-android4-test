@@ -165,7 +165,7 @@ run_variant "qemu_cpu_cortex-a8" "" "cortex-a8"
 run_variant "qemu_cpu_max" "" "max"
 run_variant "legacy_kernel_qemu" "$SYSTEM_IMAGE_DIR/kernel-qemu" ""
 if [ -n "${API22_KERNEL:-}" ] && [ -f "${API22_KERNEL:-}" ]; then
-  run_variant "api22_kernel_ranchu" "$API22_KERNEL" ""
+  run_variant "api22_kernel_qemu" "$API22_KERNEL" ""
 fi
 
 {
