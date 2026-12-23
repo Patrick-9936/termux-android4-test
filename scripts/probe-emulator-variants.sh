@@ -164,9 +164,9 @@ run_variant "qemu_cpu_cortex-a9" "" "cortex-a9"
 run_variant "qemu_cpu_cortex-a8" "" "cortex-a8"
 run_variant "qemu_cpu_max" "" "max"
 run_variant "legacy_kernel_qemu" "$SYSTEM_IMAGE_DIR/kernel-qemu" ""
-if [ -n "${API22_KERNEL:-}" ] && [ -f "${API22_KERNEL:-}" ]; then
-  run_variant "api22_kernel_qemu" "$API22_KERNEL" ""
-fi
+# Note: newer API 22/23 images only ship kernel-qemu (<3.10), which the pinned
+# emulator 34 QEMU2 backend rejects ("minimum kernel version 3.10+"), so they
+# cannot be used as a NEON-enabled kernel swap for this API 17 system image.
 
 {
   echo "# API 17 emulator CPU/kernel NEON probe"

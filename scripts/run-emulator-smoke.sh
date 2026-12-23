@@ -71,7 +71,10 @@ write_summary() {
     echo "- **APK SHA-256:** ${APK_SHA:-n/a} (${APK_SIZE:-n/a} bytes)"
     echo "- **Emulator:** $(grep -m1 'Android emulator version' "$ART/emulator-version.txt" 2>/dev/null || head -n 1 "$ART/emulator-version.txt" 2>/dev/null || echo n/a)"
     echo "- **System image:** \`system-images;android-17;default;armeabi-v7a\` (rev 6)"
-    echo "- **Boot time:** ${BOOT_SECONDS}s; **bootstrap extraction:** ${BOOTSTRAP_SECONDS}s"
+    local boot_disp="${BOOT_SECONDS}s" bs_disp="${BOOTSTRAP_SECONDS}s"
+    [ "$BOOT_SECONDS" = "n/a" ] && boot_disp="n/a"
+    [ "$BOOTSTRAP_SECONDS" = "n/a" ] && bs_disp="n/a"
+    echo "- **Boot time:** ${boot_disp}; **bootstrap extraction:** ${bs_disp}"
     echo "- **Network tests required:** ${REQUIRE_NETWORK}"
     echo
     echo "| Status | Check | Detail |"

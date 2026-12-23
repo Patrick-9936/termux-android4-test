@@ -292,7 +292,7 @@ def main():
             record("PASS", "apk-package", f"{m.group(1)} versionName={m.group(3)} versionCode={m.group(2)}")
         else:
             record("FAIL", "apk-package", "package line not com.termux or missing")
-        m = re.search(r"minSdkVersion:'(\d+)'", badging)
+        m = re.search(r"(?:minSdkVersion|sdkVersion):'(\d+)'", badging)
         if m and m.group(1) == "17":
             record("PASS", "apk-min-sdk", "minSdkVersion=17")
         else:

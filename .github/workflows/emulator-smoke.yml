@@ -18,6 +18,11 @@ on:
         required: false
         default: "900"
         type: string
+      bootstrap_stall_seconds:
+        description: Fail early if no bootstrap files appear within this many seconds (process alive or restarted)
+        required: false
+        default: "240"
+        type: string
       require_network_tests:
         description: Fail the run unless apt update and pkg install succeed inside the emulator
         required: false
@@ -48,6 +53,7 @@ jobs:
       APK_URL: ${{ inputs.apk_url }}
       BOOT_TIMEOUT_SECONDS: ${{ inputs.boot_timeout_seconds }}
       BOOTSTRAP_TIMEOUT_SECONDS: ${{ inputs.bootstrap_timeout_seconds }}
+      BOOTSTRAP_STALL_SECONDS: ${{ inputs.bootstrap_stall_seconds }}
       REQUIRE_NETWORK_TESTS: ${{ inputs.require_network_tests }}
       EMULATOR_CORES: ${{ inputs.emulator_cores }}
     steps:
