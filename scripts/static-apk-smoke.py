@@ -199,26 +199,193 @@ def _walk_function(cs, data, text, start, end, thumb):
     return score, hits
 
 
+def _mapping_segments(info, text):
+    """Return [(addr, end, mode)] from $a/$t/$d mapping symbols in .text."""
+    lo, hi = text["addr"], text["addr"] + text["size"]
+    pts = {}
+    for sym in info["symbols"]:
+        nm = sym["name"]
+        if nm in ("$a", "$t", "$d") or nm.startswith(("$a.", "$t.", "$d.")):
+            addr = sym["value"] & ~1
+            if lo <= addr < hi:
+                pts[addr] = nm[1]
+    if not pts:
+        return None
+    addrs = sorted(pts)
+    if addrs[0] > lo:
+        pts[lo] = "t"
+        addrs = [lo] + addrs
+    segs = []
+    for i, a in enumerate(addrs):
+        end = addrs[i + 1] if i + 1 < len(addrs) else hi
+        if end > a:
+            segs.append((a, end, pts[a]))
+    return segs
+
+
+def _scan_segment(cs, data, text, start, end, mode_char):
+    """Linear-scan a mapped Thumb/ARM code segment without skipdata. Stops at
+    the first undecodable instruction (linker veneers/inline data), so embedded
+    ARM veneers or literal pools are not misdecoded as Thumb NEON."""
+    if mode_char == "d":
+        return 0, []
+    mode = cs.CS_MODE_THUMB if mode_char == "t" else cs.CS_MODE_ARM
+    md = cs.Cs(cs.CS_ARCH_ARM, mode)
+    off = text["offset"] + (start - text["addr"])
+    code = data[off:off + (end - start)]
+    hits = []
+    count = 0
+    md_detail = None
+    for addr, size, mn, ops in md.disasm_lite(code, start):
+        count += 1
+        if not mn.startswith("v"):
+            continue
+        if md_detail is None:
+            md_detail = cs.Cs(cs.CS_ARCH_ARM, mode)
+            md_detail.detail = True
+        rel = addr - start
+        single = next(md_detail.disasm(code[rel:rel + size], addr, count=1), None)
+        if single is None:
+            continue
+        try:
+            gnames = [single.group_name(g) for g in single.groups or []]
+        except Exception:
+            continue
+        if "neon" in gnames:
+            hits.append((addr, mn + " " + ops))
+    return count, hits
+
+
+def _scan_code_range(cs, data, text, start, end, thumb, md_cache):
+    """Linear disasm_lite scan of [start, end); only 'v*' mnemonics are
+    re-decoded with detail to test the Capstone NEON group."""
+    mode = cs.CS_MODE_THUMB if thumb else cs.CS_MODE_ARM
+    pair = md_cache.get(mode)
+    if pair is None:
+        md_lite = cs.Cs(cs.CS_ARCH_ARM, mode)
+        md_det = cs.Cs(cs.CS_ARCH_ARM, mode)
+        md_det.detail = True
+        pair = (md_lite, md_det)
+        md_cache[mode] = pair
+    md_lite, md_det = pair
+    off = text["offset"] + (start - text["addr"])
+    code = data[off:off + (end - start)]
+    hits = []
+    for addr, size, mn, ops in md_lite.disasm_lite(code, start):
+        if not mn.startswith("v"):
+            continue
+        rel = addr - start
+        single = next(md_det.disasm(code[rel:rel + size], addr, count=1), None)
+        if single is None:
+            continue
+        try:
+            gnames = [single.group_name(g) for g in single.groups or []]
+        except Exception:
+            continue
+        if "neon" in gnames:
+            hits.append((addr, mn + " " + ops))
+    return hits
+
+
 def audit_neon(data, info):
-    """Disassemble reachable code per .ARM.exidx function (ARM or Thumb) and
-    collect NEON-group instructions. Literal pools and data are not reached."""
+    """Collect NEON-group instructions from executable code without decoding
+    data as code.
+
+    ELFs with .symtab (bootstrap binaries): scan each FUNC symbol's byte range
+    in its declared ARM/Thumb mode, splitting out $d mapping-symbol data ranges
+    (literal pools). This avoids misdecoding literal pools and linker ARM
+    veneers embedded in Thumb code.
+    Stripped ELFs (libtermux.so): fall back to .ARM.exidx-bounded CFG walks in
+    both ARM and Thumb modes."""
     try:
         import capstone as cs
     except Exception:
         return None, "capstone module not installed"
-    starts, text = _exidx_functions(data, info)
+    text = next((s for s in info["sections"] if s["name"] == ".text"), None)
+    if not text:
+        return None, "no .text section"
+    lo, hi = text["addr"], text["addr"] + text["size"]
+    segs = _mapping_segments(info, text) or []
+    dranges = sorted((a, b) for a, b, m in segs if m == "d")
+    funcs = {}
+    for sym in info["symbols"]:
+        if sym["type"] != 2 or sym["size"] == 0 or sym["shndx"] == 0:
+            continue
+        st = sym["value"] & ~1
+        if not (lo <= st < hi):
+            continue
+        en = min(st + sym["size"], hi)
+        funcs[(st, en, bool(sym["value"] & 1))] = sym["name"]
+    if funcs:
+        md_cache = {}
+        hits = []
+        for (st, en, thumb) in sorted(funcs):
+            cur = st
+            pieces = []
+            for a, b in dranges:
+                if b <= cur or a >= en:
+                    continue
+                if a > cur:
+                    pieces.append((cur, min(a, en)))
+                cur = max(cur, b)
+                if cur >= en:
+                    break
+            if cur < en:
+                pieces.append((cur, en))
+            for a, b in pieces:
+                for addr, text_ins in _scan_code_range(cs, data, text, a, b, thumb, md_cache):
+                    hits.append((f"sub_{addr:x}", addr, text_ins))
+        hits.sort(key=lambda h: h[1])
+        return hits, None
+    starts, text2 = _exidx_functions(data, info)
     if not starts:
-        return None, "no .ARM.exidx/.text sections to bound disassembly"
+        return None, "no FUNC symbols and no .ARM.exidx/.text to bound disassembly"
     hits = []
     for idx, fn in enumerate(starts):
-        end = starts[idx + 1] if idx + 1 < len(starts) else text["addr"] + text["size"]
-        arm_score, arm_hits = _walk_function(cs, data, text, fn, end, thumb=False)
-        th_score, th_hits = _walk_function(cs, data, text, fn, end, thumb=True)
+        end = starts[idx + 1] if idx + 1 < len(starts) else text2["addr"] + text2["size"]
+        arm_score, arm_hits = _walk_function(cs, data, text2, fn, end, thumb=False)
+        th_score, th_hits = _walk_function(cs, data, text2, fn, end, thumb=True)
         chosen = arm_hits if arm_score > th_score else th_hits
         for addr, text_ins in chosen:
             hits.append((f"sub_{addr:x}", addr, text_ins))
     hits.sort(key=lambda h: h[1])
     return hits, None
+
+
+def scan_bootstrap_elves(bz, bnames, out):
+    """Mapping-aware NEON audit of every ELF inside the embedded bootstrap zip."""
+    scan_count = 0
+    all_hits = []
+    skipped = []
+    audit_lines = []
+    for n in bnames:
+        if n.endswith("/"):
+            continue
+        try:
+            with bz.open(n) as f:
+                if f.read(4) != b"\x7fELF":
+                    continue
+            data = bz.read(n)
+        except Exception:
+            continue
+        info = elf_info(data)
+        if not info or info.get("machine") != 40:
+            skipped.append((n, "not ELF32 ARM"))
+            continue
+        hits, err = audit_neon(data, info)
+        if err:
+            skipped.append((n, err))
+            audit_lines.append(f"SKIP\t{n}\t{err}")
+            continue
+        scan_count += 1
+        if hits:
+            all_hits.append((n, hits))
+            audit_lines.append(f"FAIL\t{n}\t{len(hits)} NEON hits\t" +
+                               "; ".join(f"0x{a:x}: {t}" for _nm, a, t in hits[:4]))
+        else:
+            audit_lines.append(f"PASS\t{n}\t0 NEON")
+    open(os.path.join(out, "bootstrap-neon-audit.txt"), "w").write("\n".join(audit_lines) + "\n")
+    return scan_count, all_hits, skipped
 
 
 def main():
@@ -366,7 +533,7 @@ def main():
             record("FAIL", "libtermux-no-neon",
                    f"{len(hits)} NEON instructions found in armeabi-v7a libtermux.so (SIGILL on API 17 emulator / non-NEON ARMv7): {sample}")
         else:
-            record("PASS", "libtermux-no-neon", "no NEON instructions found in function symbols")
+            record("PASS", "libtermux-no-neon", "no NEON instructions found in executable code")
     else:
         record("FAIL", "libtermux-elf", f"{lt_name} missing from APK")
 
@@ -441,6 +608,22 @@ def main():
                     record("PASS", "bootstrap-apt-source", f"{m.group(1)} {m.group(2)} {m.group(3)}")
                 else:
                     record("FAIL", "bootstrap-apt-source", "no trusted=yes deb line found")
+            scan_count, all_hits, skipped = scan_bootstrap_elves(bz, bnames, out)
+            if all_hits:
+                total_hits = sum(len(h) for _, h in all_hits)
+                sample = "; ".join(f"{n}: " + ", ".join(f"0x{a:x} {t}" for _nm, a, t in h[:2])
+                                   for n, h in all_hits[:3])
+                record("FAIL", "bootstrap-elf-no-neon",
+                       f"{total_hits} NEON instructions across {len(all_hits)} bootstrap ELFs: {sample}")
+            elif skipped:
+                record("WARN", "bootstrap-elf-no-neon",
+                       f"{scan_count} ARM ELFs scanned with 0 NEON; {len(skipped)} skipped: {skipped[:3]}")
+            else:
+                record("PASS", "bootstrap-elf-no-neon",
+                       f"{scan_count} ARM ELFs scanned (mapping-aware), 0 NEON instructions")
+            extra = [p for p in ("bin/busybox", "bin/nano", "bin/unzip", "bin/patch", "bin/curl", "bin/dpkg", "bin/apt")
+                     if p in bnames]
+            record("INFO", "bootstrap-tools", ", ".join(extra) + " present" if extra else "none of busybox/nano/unzip/patch")
             second = [n for n in bnames if "second-stage" in n or "bootstrap" in n and n.startswith("etc/")]
             record("INFO", "bootstrap-second-stage", ", ".join(second) if second else "not embedded (optional)")
         except Exception as e:

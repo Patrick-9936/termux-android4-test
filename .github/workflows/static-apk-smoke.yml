@@ -6,7 +6,7 @@ on:
       apk_url:
         description: APK URL to audit statically (no emulator boot)
         required: true
-        default: https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.2/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk
+        default: https://github.com/Patrick-9936/termux-app-android4/releases/download/android4-v0.4/termux-app_0.118.3-android4.2.2_armeabi-v7a-debug.apk
         type: string
 
 permissions:

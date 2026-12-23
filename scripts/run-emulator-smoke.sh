@@ -176,6 +176,45 @@ capture_guest_diagnostics() {
   fi
 }
 
+dump_prefix_present() {
+  local d="$ART/diag" lsout plain sh_lib sh_pre bash_plain
+  mkdir -p "$d"
+  lsout="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -la $PREFIX_DIR $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/sh $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/etc/termux/bootstrap/ 2>&1" 2>&1 | tr -d '\r' || true)"
+  printf '%s\n' "$lsout" > "$d/prefix-present-ls.txt"
+  plain="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux $PREFIX_DIR/bin/sh -c 'echo SH_PLAIN_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
+  sh_lib="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux env LD_LIBRARY_PATH=$PREFIX_DIR/lib $PREFIX_DIR/bin/sh -c 'echo SH_LIBPATH_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
+  sh_pre="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux env LD_LIBRARY_PATH=$PREFIX_DIR/lib LD_PRELOAD=$PREFIX_DIR/lib/libandroid-compat.so:$PREFIX_DIR/lib/libtermux-exec-ld-preload.so $PREFIX_DIR/bin/sh -c 'echo SH_PRELOAD_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
+  bash_plain="$(timeout 15 "$ADB" -s "$SERIAL" shell "run-as com.termux $PREFIX_DIR/bin/bash -c 'echo BASH_PLAIN_OK'" 2>&1 | tr -d '\r' | head -n 4 | tr '\n' ' ' | cut -c1-220 || true)"
+  {
+    echo "sh plain: ${plain:-<empty>}"
+    echo "sh libpath: ${sh_lib:-<empty>}"
+    echo "sh preload: ${sh_pre:-<empty>}"
+    echo "bash plain: ${bash_plain:-<empty>}"
+  } > "$d/prefix-shell-probes.txt"
+  echo "[prefix-present] $(head -n 6 "$d/prefix-present-ls.txt" | tr '\n' '|' | cut -c1-240)"
+  echo "[prefix-shell-probes] sh_plain='${plain}' sh_libpath='${sh_lib}' sh_preload='${sh_pre}' bash_plain='${bash_plain}'"
+}
+
+capture_bootstrap_error_ui() {
+  local tag="${1:-bootstrap-error}" d="$ART/diag"
+  mkdir -p "$d"
+  timeout 30 "$ADB" -s "$SERIAL" shell "uiautomator dump /data/local/tmp/window-dump.xml" > "$d/uiautomator-dump-$tag.log" 2>&1 || true
+  timeout 25 "$ADB" -s "$SERIAL" shell "cat /data/local/tmp/window-dump.xml 2>/dev/null" 2>/dev/null | tr -d '\000' | head -c 300000 > "$d/ui-dump-$tag.xml" || true
+  timeout 25 "$ADB" -s "$SERIAL" shell "dumpsys notification" 2>&1 | tr -d '\000' | head -c 250000 > "$d/dumpsys-notification-$tag.txt" || true
+  timeout 25 "$ADB" -s "$SERIAL" shell "dumpsys window windows" 2>&1 | tr -d '\000' | head -c 250000 > "$d/window-windows-$tag.txt" || true
+  timeout 20 "$ADB" -s "$SERIAL" shell "ls -la /storage/sdcard0 /mnt/sdcard /sdcard /data/media 2>&1" 2>/dev/null | tr -d '\000' > "$d/storage-dirs-$tag.txt" || true
+  if [ -s "$d/ui-dump-$tag.xml" ]; then
+    echo "[diag:$tag] uiautomator UI text:"
+    grep -a -o 'text="[^"]*"' "$d/ui-dump-$tag.xml" | sed -E 's/^text="//; s/"$//; s/&#10;/ | /g; s/&quot;/"/g; s/&amp;/\&/g' | grep -a -v -E '^$|^Termux$' | head -n 30 | cut -c1-220 || true
+  else
+    echo "[diag:$tag] uiautomator dump produced no XML: $(head -n 2 "$d/uiautomator-dump-$tag.log" 2>/dev/null | tr '\n' ' ' | cut -c1-180)"
+  fi
+  if [ -s "$d/dumpsys-notification-$tag.txt" ]; then
+    echo "[diag:$tag] notification highlights:"
+    grep -a -i -E 'Termux|Crash|Bootstrap|Second Stage|exit|linker|symbol|not found' "$d/dumpsys-notification-$tag.txt" | head -n 12 | cut -c1-220 || true
+  fi
+}
+
 enable_adb_root() {
   local out
   out="$(timeout 25 "$ADB" -s "$SERIAL" root 2>&1 | tr -d '\r' || true)"
@@ -635,6 +674,7 @@ while :; do
       BS_OK=1
       BOOTSTRAP_SECONDS="$BS_ELAPSED"
       echo "bootstrap files present after ${BS_ELAPSED}s"
+      dump_prefix_present
       break
       ;;
   esac
@@ -704,8 +744,27 @@ if [ "$BS_OK" != "1" ]; then
   fail "bootstrap-extraction" "bootstrap files not found"
   exit 1
 fi
-# Let the activity finish switching from installer to terminal session.
-sleep 8
+# Let the activity finish switching from installer to terminal session. If the
+# second stage fails, TermuxInstaller shows a Bootstrap Error dialog and deletes
+# files/usr; detect that deletion and capture the dialog/notification text.
+STABLE=0
+VANISHED=0
+while [ "$STABLE" -lt 8 ]; do
+  sleep 1
+  CHK="$(timeout 20 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -x $PREFIX_DIR/bin/bash && test -x $PREFIX_DIR/bin/login && test -f $PREFIX_DIR/lib/libandroid-compat.so && echo PRESENT_NOW'" 2>&1 | tr -d '\r' || true)"
+  case "$CHK" in
+    *PRESENT_NOW*) STABLE=$((STABLE + 1)) ;;
+    *) VANISHED=1; echo "prefix disappeared after ${STABLE}s stability (Termux second-stage failure path)"; break ;;
+  esac
+done
+if [ "$VANISHED" = "1" ]; then
+  capture_bootstrap_error_ui "bootstrap-vanished"
+  capture_guest_diagnostics "bootstrap-vanished"
+  UI_TEXT="$(grep -a -o 'text="[^"]*"' "$ART/diag/ui-dump-bootstrap-vanished.xml" 2>/dev/null | sed -E 's/^text="//; s/"$//; s/&#10;/ | /g; s/&quot;/"/g; s/&amp;/\&/g' | grep -a -i -E 'bootstrap|error|exit|link|symbol|not found|command|cannot|stage' | head -n 4 | tr '\n' '|' | cut -c1-300 || true)"
+  PROBE_TEXT="$(tr '\n' ';' < "$ART/diag/prefix-shell-probes.txt" 2>/dev/null | cut -c1-260 || true)"
+  fail "bootstrap-extraction" "prefix vanished after extraction: second-stage failed and Termux deleted usr/ (probes: ${PROBE_TEXT}; ui: ${UI_TEXT:-see artifacts/diag/ui-dump})"
+  exit 1
+fi
 timeout 30 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -l $PREFIX_DIR/bin/bash $PREFIX_DIR/bin/login $PREFIX_DIR/bin/apt $PREFIX_DIR/bin/dpkg $PREFIX_DIR/lib/libandroid-compat.so $PREFIX_DIR/lib/libtermux-exec-ld-preload.so $PREFIX_DIR/etc/apt/sources.list" > "$ART/bootstrap-files.txt" 2>&1 || true
 cat "$ART/bootstrap-files.txt" 2>/dev/null || true
 BOOT_FILES_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -x $PREFIX_DIR/bin/bash && test -x $PREFIX_DIR/bin/login && test -f $PREFIX_DIR/lib/libandroid-compat.so && echo BOOT_FILES_OK'" 2>&1 | tr -d '\r' || true)"
