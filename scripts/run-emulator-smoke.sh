@@ -7,6 +7,7 @@ set -uo pipefail
 APK_URL="${1:-${APK_URL:-}}"
 BOOT_TIMEOUT="${BOOT_TIMEOUT_SECONDS:-2700}"
 BOOTSTRAP_TIMEOUT="${BOOTSTRAP_TIMEOUT_SECONDS:-900}"
+BOOTSTRAP_STALL="${BOOTSTRAP_STALL_SECONDS:-240}"
 REQUIRE_NETWORK="${REQUIRE_NETWORK_TESTS:-true}"
 EMULATOR_CORES="${EMULATOR_CORES:-2}"
 
@@ -121,9 +122,9 @@ capture_guest_diagnostics() {
   {
     echo "=== diag tag=$tag time=$(date -u +%Y-%m-%dT%H:%M:%SZ) stage=${CURRENT_STAGE:-?} ==="
     echo "\$ id"; guest_sh "id" 15
-    echo "\$ uname -a"; guest_sh "uname -a 2>&1" 15
+    echo "\$ cat /proc/cpuinfo"; guest_sh "cat /proc/cpuinfo 2>&1" 15
     echo "\$ ls -la /dev/log"; guest_sh "ls -la /dev/log 2>&1" 15
-    echo "\$ dmesg | grep -i -E 'logger|logcat'"; guest_sh "dmesg 2>&1 | grep -i -E 'logger|logcat|log device' | tail -n 10" 20
+    echo "\$ dmesg vfp/neon"; guest_sh "dmesg 2>&1" 20 | grep -i -E 'vfp|neon|logger|logcat' | tail -n 12
     echo "\$ ps (termux/zygote)"; guest_sh "ps" 20 | grep -E 'USER|termux|zygote' | head -n 25
     echo "\$ ls -la /data/data/com.termux"; guest_sh "ls -la /data/data/com.termux 2>&1" 15 | head -n 30
     echo "\$ ls -la /data/data/com.termux/files"; guest_sh "ls -la /data/data/com.termux/files 2>&1" 15 | head -n 30
@@ -165,7 +166,7 @@ capture_guest_diagnostics() {
   fi
   if [ -s "$d/tombstone_00" ]; then
     echo "[diag:$tag] tombstone_00 highlights:"
-    grep -a -E 'Cmdline|signal|Abort message|backtrace|#0[0-9] pc|libtermux|libandroid|libc\.so' "$d/tombstone_00" | head -n 14 | cut -c1-220 || true
+    grep -a -E '^pid:|^signal|Abort message|backtrace|#0[0-9] pc|libtermux|libandroid|libc\.so' "$d/tombstone_00" | head -n 14 | cut -c1-220 || true
   fi
   if [ -s "$d/logcat-shell.txt" ]; then
     echo "[diag:$tag] shell logcat first line: $(head -n 1 "$d/logcat-shell.txt" | cut -c1-180)"
@@ -185,11 +186,12 @@ enable_adb_root() {
   timeout 20 "$ADB" -s "$SERIAL" shell id > "$ART/adb-root-id.txt" 2>&1 || true
   echo "adb shell id after root attempt: $(tr -d '\r\n' < "$ART/adb-root-id.txt" 2>/dev/null | cut -c1-100)"
   local i state
-  for i in $(seq 1 30); do
-    state="$(timeout 10 "$ADB" -s "$SERIAL" shell "getprop sys.boot_completed" 2>/dev/null | tr -d '\r\n ' || true)"
+  for i in $(seq 1 8); do
+    state="$(timeout 8 "$ADB" -s "$SERIAL" shell "getprop sys.boot_completed" 2>/dev/null | tr -d '\r\n ' || true)"
     [ "$state" = "1" ] && break
     sleep 2
   done
+  echo "adb post-root boot_completed=${state:-?}"
   ADB_ONLINE=1
 }
 
@@ -442,6 +444,27 @@ pass "emulator-boot" "sys.boot_completed=1 after ${BOOT_SECONDS}s; emulator=PID 
 enable_adb_root
 cap_before="$(timeout 20 "$ADB" -s "$SERIAL" shell "ls /dev/log 2>&1; getprop ro.build.type" 2>&1 | tr -d '\r' | tr '\n' ' ' | cut -c1-160 || true)"
 info "guest-log-device" "/dev/log listing + build type: ${cap_before:-<empty>}"
+timeout 20 "$ADB" -s "$SERIAL" shell "cat /proc/cpuinfo" 2>&1 | tr -d '\000\r' > "$ART/cpuinfo.txt" || true
+echo "guest cpuinfo: $(grep -a -E '^Processor|^Features|^CPU part' "$ART/cpuinfo.txt" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
+timeout 20 "$ADB" -s "$SERIAL" shell "dmesg" 2>&1 | tr -d '\000\r' > "$ART/vfp-dmesg.txt" || true
+grep -a -i -E 'vfp|neon' "$ART/vfp-dmesg.txt" 2>/dev/null | tail -n 5 || true
+timeout 20 "$ADB" -s "$SERIAL" shell "zcat /proc/config.gz 2>/dev/null" 2>&1 | tr -d '\000\r' | grep -a -E 'CONFIG_NEON|CONFIG_VFP' > "$ART/kernel-neon-config.txt" || true
+[ -s "$ART/kernel-neon-config.txt" ] && echo "kernel config: $(tr '\n' ' ' < "$ART/kernel-neon-config.txt" | cut -c1-160)" || true
+# Probe whether userspace NEON instructions execute at all on this emulator CPU.
+for probe in neon-probe.armv7:arm neon-probe-thumb.armv7:thumb; do
+  file="${probe%%:*}"; mode="${probe##*:}"
+  [ -f "scripts/$file" ] || continue
+  dest="/data/local/tmp/neon-probe-$mode"
+  timeout 30 "$ADB" -s "$SERIAL" push "scripts/$file" "$dest" >/dev/null 2>&1 || true
+  timeout 20 "$ADB" -s "$SERIAL" shell "chmod 755 $dest" >/dev/null 2>&1 || true
+  pout="$(timeout 20 "$ADB" -s "$SERIAL" shell "$dest" 2>&1 | tr -d '\000\r' | head -n 3 | tr '\n' ' ' | cut -c1-120 || true)"
+  printf '%s mode: %s\n' "$pout" "$mode" > "$ART/neon-probe-$mode.txt"
+  if printf '%s' "$pout" | grep -q 'NEON_OK'; then
+    info "neon-probe-$mode" "userspace ARMv7 NEON ($mode) instruction executed successfully"
+  else
+    warn "neon-probe-$mode" "NEON $mode probe produced no NEON_OK (SIGILL?): '${pout:-<empty>}'"
+  fi
+done
 
 # ---------------------------------------------------------------------------
 CURRENT_STAGE="device-preflight"
@@ -613,6 +636,17 @@ while :; do
       ;;
   esac
 
+  # Native crash tombstone means the app process died (COM.termux may be
+  # restarted as a sticky service, so process-alive alone is misleading).
+  TB_COUNT="$(timeout 20 "$ADB" -s "$SERIAL" shell "ls /data/tombstones 2>/dev/null" 2>/dev/null | tr -d '\r' | grep -a -c '^tombstone_' || true)"
+  if [ "${TB_COUNT:-0}" -gt 0 ]; then
+    echo "Tombstone(s) present (${TB_COUNT}) during bootstrap; capturing diagnostics"
+    capture_guest_diagnostics "tombstone-${BS_ELAPSED}s"
+    TB_SIG="$(tr -d '\000' < "$ART/diag/tombstone_00" 2>/dev/null | grep -a -E '^signal |^pid: |#00 |#01 ' | head -n 5 | tr '\n' '|' | cut -c1-300 || true)"
+    fail "bootstrap-extraction" "native crash during bootstrap: ${TB_SIG:-see artifacts/diag/tombstone_00}"
+    exit 1
+  fi
+
   # TermuxCrashUtils writes $HOME/crash_log.md on uncaught exceptions.
   CRASH_CHECK="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux sh -c 'test -f /data/data/com.termux/files/home/crash_log.md && echo CRASHLOG_PRESENT'" 2>&1 | tr -d '\r' || true)"
   case "$CRASH_CHECK" in
@@ -636,6 +670,17 @@ while :; do
     FILES_NOW="$(timeout 25 "$ADB" -s "$SERIAL" shell "run-as com.termux ls -la /data/data/com.termux/files 2>&1" | tr -d '\r' | tr '\n' ' ' | cut -c1-240 || true)"
     echo "[bootstrap +${BS_ELAPSED}s] proc_com_termux=${PROC_NOW:-0} files=[${FILES_NOW}]"
     BS_NEXT_REPORT=$(( BS_ELAPSED + 15 ))
+  fi
+  if [ "$BS_ELAPSED" -ge 45 ] && [ "${BS_DIAG45:-0}" != "1" ]; then
+    BS_DIAG45=1
+    echo "Capturing mid-bootstrap diagnostics at +${BS_ELAPSED}s"
+    capture_guest_diagnostics "progress-${BS_ELAPSED}s"
+  fi
+  if [ "$BS_ELAPSED" -ge "$BOOTSTRAP_STALL" ]; then
+    echo "Bootstrap did not extract within ${BOOTSTRAP_STALL}s (process count ${PROC_NOW:-0}); capturing diagnostics"
+    capture_guest_diagnostics "stalled-${BS_ELAPSED}s"
+    fail "bootstrap-extraction" "bootstrap prefix still absent after ${BS_ELAPSED}s (proc_com_termux=${PROC_NOW:-0}; see artifacts/diag/)"
+    exit 1
   fi
 
   if [ "$DEAD_POLLS" -ge 2 ]; then
