@@ -224,7 +224,7 @@ esac
 
 case "${LD_PRELOAD:-}" in
   *libandroid-compat.so*) pass "LD_PRELOAD includes libandroid-compat.so" ;;
-  *) fail "LD_PRELOAD does not include libandroid-compat.so (login preload missing?)" ;;
+  *) if [ -f "$PREFIX/lib/libandroid-compat.so" ]; then fail "LD_PRELOAD does not include libandroid-compat.so (login preload missing?)"; else info "libandroid-compat.so absent (clean bootstrap); compat preload not required"; fi ;;
 esac
 case "${LD_PRELOAD:-}" in
   *libtermux-exec-ld-preload.so*) pass "LD_PRELOAD includes libtermux-exec-ld-preload.so" ;;
@@ -267,7 +267,6 @@ for f in \
   "$PREFIX/bin/pkg" \
   "$PREFIX/bin/curl" \
   "$PREFIX/bin/sh" \
-  "$PREFIX/lib/libandroid-compat.so" \
   "$PREFIX/lib/libtermux-exec-ld-preload.so" \
   "$PREFIX/etc/apt/sources.list" \
   "$PREFIX/etc/tls/cert.pem"; do
@@ -277,6 +276,11 @@ for f in \
     fail "missing: $f"
   fi
 done
+if [ -e "$PREFIX/lib/libandroid-compat.so" ]; then
+  pass "exists: $PREFIX/lib/libandroid-compat.so"
+else
+  info "libandroid-compat.so absent (clean bootstrap; optional preload)"
+fi
 
 for f in "$PREFIX/bin/bash" "$PREFIX/bin/login" "$PREFIX/bin/apt" "$PREFIX/bin/dpkg" "$PREFIX/bin/curl"; do
   if [ -x "$f" ]; then
@@ -288,7 +292,7 @@ done
 
 echo "--- key files ---"
 ls -l "$PREFIX/bin/bash" "$PREFIX/bin/login" "$PREFIX/bin/apt" "$PREFIX/bin/dpkg" "$PREFIX/bin/pkg" \
-      "$PREFIX/bin/sh" "$PREFIX/lib/libandroid-compat.so" "$PREFIX/lib/libtermux-exec-ld-preload.so" 2>&1 || true
+      "$PREFIX/bin/sh" "$PREFIX/lib/libtermux-exec-ld-preload.so" 2>&1 || true
 info "symlinks in \$PREFIX/bin: $(find "$PREFIX/bin" -type l 2>/dev/null | wc -l | tr -d ' ')"
 info "sh -> $(readlink "$PREFIX/bin/sh" 2>/dev/null || echo '<not a symlink>')"
 

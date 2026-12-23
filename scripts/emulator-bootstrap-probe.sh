@@ -6,6 +6,8 @@ P=/data/data/com.termux/files/usr
 L="$P/lib"
 C="$L/libandroid-compat.so"
 T="$L/libtermux-exec-ld-preload.so"
+# For clean bootstrap verification without compat preload, fall back to termux-exec.
+[ -f "$C" ] || C="$T"
 
 run() {
   label="$1"; shift

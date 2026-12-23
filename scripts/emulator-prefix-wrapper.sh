@@ -8,7 +8,11 @@ export PREFIX=/data/data/com.termux/files/usr
 export HOME=/data/data/com.termux/files/home
 export PATH="$PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$PREFIX/lib"
-export LD_PRELOAD="$PREFIX/lib/libandroid-compat.so:$PREFIX/lib/libtermux-exec-ld-preload.so"
+if [ -f "$PREFIX/lib/libandroid-compat.so" ]; then
+  export LD_PRELOAD="$PREFIX/lib/libandroid-compat.so:$PREFIX/lib/libtermux-exec-ld-preload.so"
+else
+  export LD_PRELOAD="$PREFIX/lib/libtermux-exec-ld-preload.so"
+fi
 export TMPDIR="$PREFIX/tmp"
 export TERM="${TERM:-xterm-256color}"
 export LANG="${LANG:-C.UTF-8}"
