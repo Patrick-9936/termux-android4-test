@@ -36,16 +36,44 @@ set +o pipefail
 yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
 set -o pipefail
 
-echo "== Install platform-tools and API 17 armeabi-v7a system image =="
-"$SDKMANAGER" --sdk_root="$SDK" --install \
+echo "== Install platform-tools, API 17 armeabi-v7a system image, and emulator package metadata =="
+# sdkmanager installs the current emulator; we keep its package.xml (so
+# avdmanager sees the emulator package) and then replace the binaries with the
+# pinned 34.1.19 archive below.
+if ! "$SDKMANAGER" --sdk_root="$SDK" --install \
   "platform-tools" \
-  "system-images;android-17;default;armeabi-v7a"
+  "emulator" \
+  "system-images;android-17;default;armeabi-v7a" > "$TMP/sdkmanager.log" 2>&1; then
+  echo "sdkmanager install failed:"
+  tr '\r' '\n' < "$TMP/sdkmanager.log" | tail -n 80
+  exit 1
+fi
+tr '\r' '\n' < "$TMP/sdkmanager.log" | grep -E 'done\.|100%|Installing|Warning|Error' | tail -n 20 || true
 
 echo "== Install pinned emulator 34.1.19 (build 11525734) =="
+EMU_PKG_XML="$TMP/emulator-package.xml"
+if [ -f "$SDK/emulator/package.xml" ]; then
+  cp "$SDK/emulator/package.xml" "$EMU_PKG_XML"
+else
+  echo "WARN: sdkmanager did not create emulator/package.xml"
+fi
 curl -fsSL --retry 3 -o emulator.zip "$EMULATOR_URL"
 echo "$EMULATOR_SHA256  emulator.zip" | sha256sum -c -
 rm -rf "$SDK/emulator"
 unzip -q emulator.zip -d "$SDK"
+if [ -f "$EMU_PKG_XML" ]; then
+  cp "$EMU_PKG_XML" "$SDK/emulator/package.xml"
+  python3 - "$SDK/emulator/package.xml" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+text = re.sub(
+    r"<revision>.*?</revision>",
+    "<revision><major>34</major><minor>1</minor><micro>19</micro></revision>",
+    text, count=1, flags=re.S)
+open(path, "w").write(text)
+PY
+fi
 
 if [ ! -x "$SDK/emulator/emulator" ]; then
   echo "ERROR: emulator binary not found at $SDK/emulator/emulator after unzip"
